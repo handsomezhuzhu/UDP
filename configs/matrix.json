@@ -1,0 +1,8 @@
+{
+  "scenarios": [
+    {"name": "no-loss", "config": "configs/no_loss.json", "mode": "stop", "cc": "none"},
+    {"name": "loss-1pct", "config": "configs/loss-1pct.json", "mode": "stop", "cc": "none"},
+    {"name": "loss-5pct", "config": "configs/loss-5pct.json", "mode": "stop", "cc": "none"}
+  ],
+  "repetitions": 3
+}
