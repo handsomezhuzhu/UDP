@@ -1,5 +1,7 @@
 # 实现指南与开发约定
 
+最终实现语言固定为 Python 3.10+，具体标准库和运行方式见 [Python 实现约定](./python.md)。本项目的通信必须使用真实 UDP socket，不能用程序内部的函数调用、共享内存或队列模拟 A、B 之间的网络传输。
+
 ## 1. 实现顺序
 
 按照下面顺序编码，每完成一层就保留一个可运行版本。
@@ -68,10 +70,10 @@
 
 ## 2. 建议命令行接口
 
-以下命令行是实现目标，具体可根据使用语言调整，但参数含义需要保持一致：
+以下命令行是 Python 实现目标，参数含义固定：
 
 ```text
-rudp endpoint \
+python -m rudp_endpoint \
   --role A|B \
   --bind <ip:port> \
   --peer <ip:port> \
@@ -101,37 +103,40 @@ rudp endpoint \
 
 ## 3. 配置文件
 
-配置文件至少包含以下字段。格式可以是 JSON、YAML 或 TOML，但默认配置必须能在无额外参数时运行。
+配置文件使用 JSON，避免引入不必要的第三方依赖。默认配置必须能在无额外参数时运行。
 
-```text
-transport:
-  max_payload: 1200
-  receive_buffer_bytes: 65536
-  window_packets: 32
-  max_retransmissions: 12
-  idle_timeout_ms: 30000
-
-timer:
-  initial_rto_ms: 1000
-  min_rto_ms: 200
-  max_rto_ms: 3000
-  ack_delay_ms: 0
-  time_wait_ms: 6000
-
-congestion:
-  initial_cwnd_packets: 2
-  initial_ssthresh_packets: 16
-  algorithm: reno
-
-fault_injection:
-  enabled: false
-  seed: 1
-  drop_rate: 0.0
-  ack_drop_rate: 0.0
-  duplicate_rate: 0.0
-  reorder_rate: 0.0
-  corrupt_rate: 0.0
-  delay_ms: 0
+```json
+{
+  "transport": {
+    "max_payload": 1200,
+    "receive_buffer_bytes": 65536,
+    "window_packets": 32,
+    "max_retransmissions": 12,
+    "idle_timeout_ms": 30000
+  },
+  "timer": {
+    "initial_rto_ms": 1000,
+    "min_rto_ms": 200,
+    "max_rto_ms": 3000,
+    "ack_delay_ms": 0,
+    "time_wait_ms": 6000
+  },
+  "congestion": {
+    "initial_cwnd_packets": 2,
+    "initial_ssthresh_packets": 16,
+    "algorithm": "reno"
+  },
+  "fault_injection": {
+    "enabled": false,
+    "seed": 1,
+    "drop_rate": 0.0,
+    "ack_drop_rate": 0.0,
+    "duplicate_rate": 0.0,
+    "reorder_rate": 0.0,
+    "corrupt_rate": 0.0,
+    "delay_ms": 0
+  }
+}
 ```
 
 配置校验要求：
