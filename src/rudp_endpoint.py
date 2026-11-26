@@ -20,6 +20,7 @@ from rudp.arq.stop_and_wait import StopAndWaitReceiver, StopAndWaitSender
 from rudp.connection import Connection
 from rudp.config import Config, load
 from rudp.constants import MAX_PAYLOAD
+from rudp.fault_injector import FaultInjector
 
 
 def parse_address(value: str) -> tuple[str, int]:
@@ -112,7 +113,8 @@ def main() -> None:
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(args.bind)
-    connection = Connection(sock)
+    injector = FaultInjector(config.fault_injection)
+    connection = Connection(sock, fault_injector=injector)
     try:
         if args.role == "A":
             if args.peer is None or args.input is None:

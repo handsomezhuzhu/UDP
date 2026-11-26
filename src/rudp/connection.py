@@ -9,6 +9,7 @@ import socket
 import time
 
 from .constants import FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN
+from .fault_injector import FaultInjector
 from .packet import Packet, PacketError, decode, encode
 from .sequence import add
 
@@ -48,6 +49,7 @@ class NegotiatedOptions:
 class Connection:
     sock: socket.socket
     peer: tuple[str, int] | None = None
+    fault_injector: FaultInjector | None = None
     connection_id: int = 0
     state: ConnectionState = ConnectionState.CLOSED
     send_next: int = 0
@@ -57,7 +59,16 @@ class Connection:
     def _send(self, packet: Packet) -> None:
         if self.peer is None:
             raise ProtocolStateError("peer address is not set")
-        self.sock.sendto(encode(packet), self.peer)
+        datagram = encode(packet)
+        if self.fault_injector is None:
+            self.sock.sendto(datagram, self.peer)
+            return
+        self.fault_injector.transmit(
+            self.sock,
+            datagram,
+            self.peer,
+            is_ack=bool(packet.flags & FLAG_ACK and not packet.flags & FLAG_SYN and not packet.flags & FLAG_DATA),
+        )
 
     def _receive(self, deadline: float) -> Packet:
         while True:
