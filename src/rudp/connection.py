@@ -8,7 +8,7 @@ import secrets
 import socket
 import time
 
-from .constants import FLAG_ACK, FLAG_FIN, FLAG_RST, FLAG_SYN
+from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_RST, FLAG_SYN
 from .fault_injector import FaultInjector
 from .packet import Packet, PacketError, decode, encode
 from .sequence import add
