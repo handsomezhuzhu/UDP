@@ -1,5 +1,7 @@
 # 基于 UDP 的可靠双向传输项目方案
 
+具体协议字段、序号语义、模块接口、状态机和测试验收标准已经拆分到 [技术文档索引](./README.md)。本文保留项目范围、演进路线和里程碑；涉及线上行为时，以 [协议规范](./protocol.md) 为准。
+
 ## 1. 项目定位
 
 本项目对应计算机网络课程作业的“基于 UDP 的可靠传输”。A、B 两台计算机使用 UDP 双向传输数据，在 UDP 数据报之上自行设计一个简化的可靠传输层，完成数据可靠性、流量控制和拥塞控制。
@@ -70,32 +72,34 @@ V1 主要用于调试和演示。V2 和 V3 构成稳定的课程作业基线。V
 | `magic` | `uint16` | 协议标识，用于快速丢弃非本协议数据 |
 | `version` | `uint8` | 协议版本 |
 | `flags` | `uint8` | `SYN`、`ACK`、`DATA`、`FIN`、`RST` 等标志 |
+| `header_len` | `uint16` | 可靠传输层头部长度，V1 为 44 字节 |
 | `connection_id` | `uint32` | 一次逻辑连接的标识 |
 | `sequence_number` | `uint32` | 数据包序号 |
-| `ack_number` | `uint32` | 最高连续确认序号 |
+| `ack_number` | `uint32` | 下一个期望收到的可靠序号 |
 | `sack_bitmap` | `uint32` 或 `uint64` | `ack_number` 后续已经收到的数据包位图 |
-| `receive_window` | `uint32` | 接收方当前可接收的数据量 |
+| `receive_window` | `uint32` | 接收方当前可接收的数据量，单位为字节 |
 | `payload_length` | `uint16` | 有效数据长度 |
+| `reserved` | `uint32` | 保留字段，V1 置零 |
 | `timestamp` | `uint64` | 发送时间戳，用于 RTT 测量 |
 | `checksum` | `uint32` | 头部和数据的 CRC32 校验值 |
 | `payload` | 字节数组 | 文件片段或应用消息 |
 
 ### 5.1 序号和确认号
 
-数据按数据包编号，序号从一个连接建立时协商的初始值开始递增。`ack_number` 表示已经连续收到的最高序号。`sack_bitmap` 的第 `i` 位表示 `ack_number + 1 + i` 是否已经到达。
+数据按可靠报文编号，序号从一个连接建立时协商的初始值开始递增。`ack_number` 表示接收方下一个期望收到的序号，序号小于它的可靠报文均已连续收到。`sack_bitmap` 的第 `i` 位表示 `ack_number + 1 + i` 是否已经到达。
 
-例如，接收方已经连续收到 20，21 和 23 已经到达，22 尚未到达，确认信息可以表示为：
+例如，接收方已经连续收到 20、21，23 已经到达，22 尚未到达，确认信息可以表示为：
 
 ```text
-ack_number  = 21
-sack_bitmap  = 00000000000000000000000000000010
+ack_number  = 22
+sack_bitmap  = 00000000000000000000000000000001
 ```
 
-位图长度可以先使用 32 位，后续根据实验效果扩展为 64 位。序号运算统一使用无符号整数的回绕比较函数，避免序号溢出时直接使用普通整数比较。
+位图长度可以先使用 32 位，后续根据实验效果扩展为 64 位。V2 的有效发送窗口不超过位图覆盖范围。序号运算统一使用无符号整数的回绕比较函数，避免序号溢出时直接使用普通整数比较。
 
 ### 5.2 数据包长度
 
-默认最大数据包长度使用 1200 字节左右的 Payload，实际值通过配置文件调整。发送方将大文件切分为多个数据包，避免依赖 IP 分片。接收方根据序号重新组装为原始文件。
+默认最大数据包长度使用 1200 字节左右的 Payload，可靠传输层头部为 44 字节，实际值通过配置文件调整。发送方将大文件切分为多个数据包，避免依赖 IP 分片。接收方根据序号重新组装为原始文件。
 
 ### 5.3 校验和
 
@@ -109,8 +113,8 @@ UDP 自带校验和用于检测基础传输错误。可靠传输层额外计算 
 
 ```text
 A → B  SYN(seq=x, connection_id)
-B → A  SYN-ACK(seq=y, ack=x)
-A → B  ACK(ack=y)
+B → A  SYN-ACK(seq=y, ack=x+1)
+A → B  ACK(ack=y+1)
 ```
 
 握手阶段可以交换以下参数。
@@ -216,7 +220,7 @@ Selective Repeat 作为最终推荐的可靠传输模式。
 
 流量控制解决接收方处理速度小于发送方发送速度的问题。
 
-接收方根据接收缓存剩余容量计算 `receive_window`。发送方根据以下关系限制未确认数据量。
+接收方根据接收缓存剩余容量计算 `receive_window`，单位为字节。发送方维护同样以字节为单位的 `cwnd`，并根据以下关系限制未确认数据量。
 
 ```text
 effective_window = min(receive_window, congestion_window)
@@ -358,7 +362,14 @@ B → A  DATA(seq=36, ack=10)
 ```text
 UDP/
 ├─ docs/
-│  └─ plan.md
+│  ├─ README.md
+│  ├─ plan.md
+│  ├─ protocol.md
+│  ├─ architecture.md
+│  ├─ algorithms.md
+│  ├─ state-machine.md
+│  ├─ implementation.md
+│  └─ testing.md
 ├─ src/
 │  ├─ common/
 │  │  ├─ packet.h / packet.py

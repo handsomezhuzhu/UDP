@@ -1,0 +1,262 @@
+# 可靠 UDP 协议规范
+
+## 1. 设计范围
+
+本协议是运行在 UDP Payload 之上的简化可靠传输协议。它只负责两个端点之间的连接管理、可靠传输、流量控制、拥塞控制和统计，不提供加密、身份认证或多路复用。
+
+协议的主要目标是用课程中学习过的机制构造一个可观察、可测试的传输层：序号、累计确认、滑动窗口、超时重传、选择性重传、接收窗口和 AIMD 拥塞控制。
+
+V1 的实现模式可以是停等或 Go-Back-N；V2 在同一报文格式上增加 Selective Repeat 和 SACK。模式由连接建立时协商，双方必须使用相同模式。
+
+## 2. 端点标识和连接标识
+
+一个端点由 UDP 地址和端口表示：
+
+```text
+endpoint = ip_address:udp_port
+```
+
+V1 默认使用 IPv4。A 端主动连接 B 端，B 端先绑定本地地址并进入监听状态。一次连接由以下信息共同识别：
+
+```text
+(local_endpoint, peer_endpoint, connection_id)
+```
+
+`connection_id` 为连接发起方生成的非零 `uint32`。B 在 `SYN-ACK` 中原样返回，后续报文必须携带相同值。收到未知连接标识的报文时，端点丢弃报文并增加 `unknown_connection` 统计；是否发送 `RST` 由实现配置决定，默认不主动响应。
+
+## 3. UDP 数据报布局
+
+每个 UDP 数据报由一个固定长度的可靠传输层头部和可选 Payload 组成。V1 头部固定为 44 字节，所有整数采用网络字节序（big-endian），禁止直接序列化带有编译器填充的结构体。
+
+### 3.1 固定头部
+
+| 偏移 | 长度 | 字段 | 类型 | 取值或含义 |
+| ---: | ---: | --- | --- | --- |
+| 0 | 2 | `magic` | `uint16` | 固定为 `0x5255`，表示 Reliable UDP |
+| 2 | 1 | `version` | `uint8` | 当前为 `1` |
+| 3 | 1 | `flags` | `uint8` | 报文类型和控制标志 |
+| 4 | 2 | `header_len` | `uint16` | V1 固定为 `44` |
+| 6 | 4 | `connection_id` | `uint32` | 逻辑连接标识 |
+| 10 | 4 | `sequence_number` | `uint32` | 本报文序号；纯 ACK 不消耗序号 |
+| 14 | 4 | `ack_number` | `uint32` | 下一个期望收到的可靠序号 |
+| 18 | 4 | `sack_bitmap` | `uint32` | 累计 ACK 之后的乱序接收位图 |
+| 22 | 4 | `receive_window` | `uint32` | 接收方剩余缓存，单位为字节 |
+| 26 | 2 | `payload_length` | `uint16` | Payload 字节数 |
+| 28 | 4 | `reserved` | `uint32` | V1 必须置零，解码时忽略 |
+| 32 | 8 | `timestamp` | `uint64` | 单调时钟时间戳或诊断标记 |
+| 40 | 4 | `checksum` | `uint32` | CRC32，计算时本字段置零 |
+
+推荐的最大 Payload 为 1200 字节，最大 UDP 数据报为 1244 字节。这个大小小于常见链路的 IPv4 MTU，能够避免依赖 IP 分片。`payload_length` 不能超过配置的最大值。
+
+### 3.2 flags
+
+| 标志 | 值 | 说明 |
+| --- | ---: | --- |
+| `SYN` | `0x01` | 建立连接请求或响应 |
+| `ACK` | `0x02` | 头部中的确认字段有效；DATA 可以同时携带 ACK |
+| `DATA` | `0x04` | Payload 是应用数据 |
+| `FIN` | `0x08` | 发送方不再发送新的应用数据 |
+| `RST` | `0x10` | 连接异常终止 |
+| `PROBE` | `0x20` | 零窗口探测 |
+| `META` | `0x40` | Payload 是传输元数据；可与 `DATA` 同时使用 |
+| `KEEPALIVE` | `0x80` | 保活或空闲检测报文 |
+
+组合规则如下：
+
+- `SYN`、`FIN`、`RST`、`PROBE`、`KEEPALIVE` 不能携带文件数据。
+- `DATA` 可以和 `ACK`、`META` 组合。
+- `SYN-ACK` 使用 `SYN | ACK`。
+- 普通纯确认使用 `ACK`，Payload 长度为零。
+- 未知标志位直接丢弃并记录 `invalid_flags`。
+
+## 4. 序号和确认语义
+
+### 4.1 序号空间
+
+序号为 32 位无符号整数，按模 `2^32` 回绕。每个方向独立维护自己的序号空间。
+
+- `SYN` 占用一个序号。
+- `DATA` 占用一个序号。
+- `FIN` 占用一个序号。
+- 纯 `ACK` 不占用序号，发送时可以把 `sequence_number` 填为当前 `send_next`。
+
+连接发起方的第一个 SYN 使用初始发送序号 `iss_a`，B 的 SYN-ACK 使用 `iss_b`。双方收到 SYN 后都把对端的下一个期望序号设为 `iss + 1`。
+
+### 4.2 累计 ACK
+
+`ack_number` 采用“下一个期望序号”的语义。若 `ack_number = k`，表示序号小于 `k` 的可靠报文已经按序收到并完成接收处理，下一个希望收到的是 `k`。
+
+连接建立示例：
+
+```text
+A → B  SYN(seq=100)
+B → A  SYN-ACK(seq=500, ack=101)
+A → B  ACK(ack=501)
+A → B  DATA(seq=101, ack=501)
+```
+
+这样可以避免“最高连续序号”在连接刚建立或序号为零时需要额外使用哨兵值。
+
+### 4.3 SACK 位图
+
+V1 头部提供 32 位位图。位 `i`（从最低位开始）表示序号：
+
+```text
+sack_sequence(i) = ack_number + 1 + i
+```
+
+位图只描述累计 ACK 之后的乱序数据包。比如 `ack_number = 22`，序号 23 已收到而 22 尚未收到，则 `sack_bitmap` 的第 0 位为 1。
+
+收到序号 22 后，接收方将累计 ACK 推进；原来的位图需要按新的 `ack_number` 重新计算，不能直接沿用旧位图。
+
+为了保证位图和序号比较无歧义，V2 的有效发送窗口最多为 32 个数据包。即使以后扩展更大的位图，也必须满足：序号空间至少是最大有效窗口的两倍。
+
+### 4.4 序号回绕比较
+
+普通整数大小比较不能处理序号回绕。两序号的距离必须小于 `2^31`，并使用有符号差值判断先后：
+
+```text
+seq_before(a, b) = signed_int32(a - b) < 0
+seq_before_or_equal(a, b) = signed_int32(a - b) <= 0
+```
+
+窗口判断使用序号距离：
+
+```text
+0 <= seq_distance(rcv_nxt, seq) < receive_window_packets
+```
+
+测试必须覆盖 `0xffffffff` 到 `0x00000000` 的回绕情况。
+
+## 5. 校验和和解码规则
+
+CRC32 覆盖整个可靠传输层报文：固定头部和 Payload。计算前将 `checksum` 字段置零。发送端把计算结果写回头部；接收端重新计算并比较。
+
+接收路径必须按以下顺序检查：
+
+1. UDP 数据报长度至少为 44 字节。
+2. `magic`、`version`、`header_len` 正确。
+3. `payload_length` 与实际报文长度一致。
+4. `payload_length` 没有超过配置的最大值。
+5. `checksum` 正确。
+6. 来源地址、端口和 `connection_id` 与连接状态匹配。
+7. flags 组合合法。
+8. 序号处于当前接收窗口或属于可安全确认的旧报文。
+
+前五步失败的报文不得修改任何协议状态，也不得交付应用层。校验失败默认静默丢弃，只增加 `checksum_error` 计数；发送方依靠超时检测丢失。
+
+## 6. 连接控制报文
+
+### 6.1 建立连接
+
+```text
+A → B  SYN(seq=iss_a, ack=0, payload=options)
+B → A  SYN-ACK(seq=iss_b, ack=iss_a+1, payload=options)
+A → B  ACK(seq=send_next_a, ack=iss_b+1)
+```
+
+握手 Payload 使用简单的 TLV 参数：
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `max_payload` | `uint16` | 最大应用 Payload |
+| `receive_buffer` | `uint32` | 接收缓存字节数 |
+| `arq_mode` | `uint8` | `0=stop-and-wait, 1=GBN, 2=SR` |
+| `cc_mode` | `uint8` | `0=none, 1=Tahoe, 2=Reno` |
+| `sack_bits` | `uint8` | V1 为 0，V2 为 32 |
+| `options_version` | `uint8` | 参数编码版本 |
+
+双方对参数取兼容范围的交集。若不能达成一致，发送 `RST` 并记录协商失败原因。
+
+SYN、SYN-ACK 和最终 ACK 都需要超时重传。重复收到 SYN-ACK 时，A 重发最终 ACK；B 在收到重复 SYN 时重发 SYN-ACK。
+
+### 6.2 关闭连接
+
+发送方只有在本地应用队列为空、发送缓冲区全部确认后才发送 FIN。FIN 采用当前 `send_next` 的序号，收到对端对 FIN 的累计确认后才推进发送状态。
+
+正常关闭示例：
+
+```text
+A → B  FIN(seq=200, ack=700)
+B → A  ACK(ack=201)
+B → A  FIN(seq=700, ack=201)
+A → B  ACK(ack=701)
+```
+
+FIN 的具体连接状态转移见 [状态机](./state-machine.md)。关闭报文丢失时，依靠重复发送和超时退出；一方不能因为本地已经发送 FIN 就立即丢弃仍在接收的数据。
+
+## 7. ARQ 模式
+
+### 7.1 停等
+
+停等模式将有效发送窗口限制为一个可靠报文。发送一个 DATA 后，只有收到推进了 `ack_number` 的 ACK 才发送下一个 DATA。重复 DATA 只重新发送 ACK，不向应用交付两次。
+
+### 7.2 Go-Back-N
+
+接收方只接受 `rcv_nxt`，乱序报文丢弃并返回当前累计 ACK。发送方只为最早未确认报文维护定时器，超时后从 `send_base` 重传所有未确认报文。
+
+### 7.3 Selective Repeat
+
+接收方可以在接收窗口内缓存乱序报文，并用 SACK 位图报告已经收到的报文。发送方为未确认报文分别记录发送时间，只重传超时或被缺口指示的报文。
+
+SR 的接收窗口不能超过 SACK 能覆盖的范围。V2 默认最多 32 个数据包，接收缓存不足时通过 `receive_window` 降低发送方有效窗口。
+
+## 8. 流量控制和拥塞控制字段
+
+`receive_window` 使用字节作为单位，表示从接收缓存当前占用位置开始还能接受的应用数据量。发送方的可用发送额度为：
+
+```text
+effective_window = min(peer_rwnd, cwnd)
+sendable = effective_window - bytes_in_flight
+```
+
+`cwnd` 是本地状态，不写入报文；对端只能通过 ACK 中的 `receive_window` 影响流量控制。拥塞控制的具体更新规则见 [核心算法](./algorithms.md)。
+
+当 `receive_window = 0` 时，发送方停止新的 DATA，周期性发送 `PROBE | ACK`。探测包不携带应用数据，不改变发送序号；收到窗口恢复的 ACK 后继续发送。
+
+## 9. 应用 Payload
+
+传输层 DATA 的 Payload 采用一个简单的应用记录格式，使文件传输和控制消息能够共用连接。
+
+### 9.1 应用记录头
+
+| 偏移 | 长度 | 字段 | 含义 |
+| ---: | ---: | --- | --- |
+| 0 | 1 | `kind` | 应用记录类型 |
+| 1 | 4 | `transfer_id` | 一次文件传输或控制会话标识 |
+| 5 | 8 | `offset` | 文件数据偏移；控制消息为 0 |
+| 13 | 8 | `total_size` | 文件总大小；控制消息为 0 |
+| 21 | N | `body` | 记录内容 |
+
+应用记录头长度为 21 字节，因此文件 DATA 的最大 Body 为 `max_payload - 21`。
+
+### 9.2 kind
+
+| 值 | 类型 | Body 内容 |
+| ---: | --- | --- |
+| 1 | `FILE_META` | 文件名长度、文件名、文件大小和 SHA-256 |
+| 2 | `FILE_CHUNK` | 文件数据片段 |
+| 3 | `FILE_END` | 发送端最终 SHA-256 |
+| 4 | `CONTROL` | UTF-8 控制命令，例如 `PAUSE`、`RESUME`、`CANCEL` |
+| 5 | `STATUS` | 进度、错误码或状态信息 |
+
+文件名只保留文件名部分，不接受路径分隔符和 `..`。接收端根据 `transfer_id` 和 `offset` 写入临时文件，收到 `FILE_END` 后计算 SHA-256，校验通过再改名为最终文件。
+
+V1 要求一个应用记录可以放入一个 DATA Payload。需要传输更大的控制消息时，后续版本再增加应用层分片，不能在 V1 中默默截断。
+
+## 10. 错误处理
+
+| 错误 | 处理 |
+| --- | --- |
+| 报文过短或长度不一致 | 丢弃并计数 |
+| magic/version/header 错误 | 丢弃并计数 |
+| CRC32 错误 | 丢弃并计数，等待发送方超时重传 |
+| 来源地址不匹配 | 丢弃并计数 |
+| 未知连接 | 丢弃，必要时发送 RST |
+| 序号超出接收窗口 | 发送当前 ACK，丢弃数据 |
+| 重复数据 | 不重复交付，重新发送 ACK |
+| 协议状态非法 | 发送 RST，记录状态和报文类型 |
+| 单包重传超过上限 | 发送 RST，连接失败 |
+| 空闲超时 | 发送 RST 或关闭连接 |
+
+任何错误都要带有连接标识、报文类型、序号和错误计数，便于在实验日志中定位问题；日志不得打印完整文件内容。
