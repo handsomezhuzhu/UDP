@@ -105,14 +105,14 @@ while connection.running:
 
 ```powershell
 $env:PYTHONPATH = "src"
-python -m rudp_endpoint --role B --bind 0.0.0.0:9002 --output results/received.bin --mode sr --cc reno --config configs/no_loss.json --log results/raw/b.log
+python -m rudp_endpoint --role B --bind 0.0.0.0:9002 --output results/received.bin --mode stop --cc none --config configs/no_loss.json --log results/raw/b.log
 ```
 
 A 端：
 
 ```powershell
 $env:PYTHONPATH = "src"
-python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 192.168.56.12:9002 --input testdata/sample.bin --mode sr --cc reno --config configs/loss-1pct.json --log results/raw/a.log
+python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 192.168.56.12:9002 --input testdata/sample.bin --mode stop --cc none --config configs/loss-1pct.json --log results/raw/a.log
 ```
 
 A、B 使用同一程序入口，通过 `--role` 区分运行点。提交时在运行说明中分别给出 A、B 命令。

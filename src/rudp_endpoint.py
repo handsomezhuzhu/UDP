@@ -18,6 +18,7 @@ from rudp.application.records import (
 )
 from rudp.arq.stop_and_wait import StopAndWaitReceiver, StopAndWaitSender
 from rudp.connection import Connection
+from rudp.config import Config, load
 from rudp.constants import MAX_PAYLOAD
 
 
@@ -28,14 +29,19 @@ def parse_address(value: str) -> tuple[str, int]:
     return host, int(port)
 
 
-def send_file(connection: Connection, path: Path) -> None:
-    sender = StopAndWaitSender(connection)
+def send_file(connection: Connection, path: Path, config: Config | None = None) -> None:
+    config = config or Config()
+    sender = StopAndWaitSender(
+        connection,
+        rto=config.timer.initial_rto_ms / 1000,
+        max_retries=config.transport.max_retransmissions,
+    )
     transfer_id = secrets.randbits(32) or 1
     data = path.read_bytes()
     digest = hashlib.sha256(data).digest()
     sender.send(encode(make_file_meta(transfer_id, path.name, len(data), digest)))
 
-    chunk_size = MAX_PAYLOAD - 21
+    chunk_size = config.transport.max_payload - 21
     for offset in range(0, len(data), chunk_size):
         sender.send(
             encode(
@@ -53,7 +59,8 @@ def send_file(connection: Connection, path: Path) -> None:
     )
 
 
-def receive_file(connection: Connection, output: Path) -> None:
+def receive_file(connection: Connection, output: Path, config: Config | None = None) -> None:
+    config = config or Config()
     receiver = StopAndWaitReceiver(connection)
     file_data = bytearray()
     expected_digest: bytes | None = None
@@ -93,7 +100,15 @@ def main() -> None:
     parser.add_argument("--peer", type=parse_address)
     parser.add_argument("--input", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--mode", choices=("stop", "gbn", "sr"), default="stop")
+    parser.add_argument("--cc", choices=("none", "tahoe", "reno"), default="none")
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--log", type=Path)
     args = parser.parse_args()
+
+    if args.mode != "stop":
+        parser.error("gbn and sr endpoints are not wired to the socket yet")
+    config = load(args.config)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(args.bind)
@@ -103,12 +118,12 @@ def main() -> None:
             if args.peer is None or args.input is None:
                 parser.error("role A requires --peer and --input")
             connection.connect(args.peer)
-            send_file(connection, args.input)
+            send_file(connection, args.input, config)
         else:
             if args.output is None:
                 parser.error("role B requires --output")
             connection.accept()
-            receive_file(connection, args.output)
+            receive_file(connection, args.output, config)
     finally:
         connection.close()
 
