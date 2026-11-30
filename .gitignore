@@ -6,9 +6,7 @@ dist/
 .pytest_cache/
 .coverage
 coverage.xml
-results/raw/
-results/tables/
-results/figures/
+results/
 received-*.bin
 *.part
 .tmp*/
