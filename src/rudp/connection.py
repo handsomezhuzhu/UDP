@@ -279,6 +279,7 @@ class Connection:
         timeout: float = 0.2,
         retries: int = 5,
         time_wait: float = 0.0,
+        close_socket: bool = True,
     ) -> None:
         """Close the connection with a FIN exchange.
 
@@ -299,7 +300,8 @@ class Connection:
         """
 
         if self.state is not ConnectionState.ESTABLISHED:
-            self.sock.close()
+            if close_socket:
+                self.sock.close()
             self.state = ConnectionState.CLOSED
             return
 
@@ -373,5 +375,6 @@ class Connection:
                         )
                     )
 
-        self.sock.close()
+        if close_socket:
+            self.sock.close()
         self.state = ConnectionState.CLOSED
