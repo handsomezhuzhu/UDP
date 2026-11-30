@@ -1008,23 +1008,32 @@ class TransferSession:
             self.inbound.abort()
 
     def notify_peer(self, error: BaseException) -> None:
-        """Send a best-effort RST so the peer stops waiting."""
+        """Tell the peer the transfer failed, so it stops waiting.
+
+        The RST is the only signal the peer gets, and it travels over the same
+        lossy path as everything else: a single transmission can be dropped,
+        after which the peer waits out its entire idle timeout (30 s by
+        default) before reporting a network fault for what was a local
+        decision. Sending it three times costs three datagrams and makes a
+        total loss unlikely; a duplicate RST is harmless because the handler
+        only raises.
+        """
 
         if self.connection.peer is None:
             return
         reason = f"{type(error).__name__}: {error}".encode("utf-8")[:200]
-        try:
-            self.connection._send(
-                Packet(
-                    flags=FLAG_RST,
-                    connection_id=self.connection.connection_id,
-                    sequence_number=self.connection.send_next,
-                    ack_number=self.connection.receive_next,
-                    payload=reason,
-                )
-            )
-        except OSError:
-            pass
+        packet = Packet(
+            flags=FLAG_RST,
+            connection_id=self.connection.connection_id,
+            sequence_number=self.connection.send_next,
+            ack_number=self.connection.receive_next,
+            payload=reason,
+        )
+        for _ in range(3):
+            try:
+                self.connection._send(packet)
+            except OSError:
+                return
 
 
 def _resolve_output_path(output: Path) -> Path:
