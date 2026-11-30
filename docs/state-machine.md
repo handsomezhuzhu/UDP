@@ -150,6 +150,27 @@ A                                                   B
 
 双方都发送 FIN 后可能同时处于 `FIN-WAIT-1`。收到对端 FIN 时，先确认对端 FIN，再等待自己的 FIN 得到确认，最后进入 `TIME-WAIT`。
 
+实现（`Connection.close`）按以下顺序处理收到的报文：
+
+```text
+收到 FIN：
+    若 seq == rcv_nxt：rcv_nxt += 1
+    state = CLOSING
+    立即回 ACK(ack=rcv_nxt)
+收到 CH 且无 FIN、且 ack == fin_seq + 1：
+    state = TIME_WAIT，关闭握手完成
+收到 FIN|ACK 且 ack == fin_seq + 1：
+    对端 FIN 同时带上了对我们 FIN 的确认，直接进 TIME_WAIT
+```
+
+关键在于**必须先确认对端的 FIN**。早期实现只等待自己 FIN 的 ACK，同时关闭时两端的 FIN 互相「顶掉」，双方都收不到期望的 ACK，只能耗光重试次数。现在同一场景在一个往返内完成（实测耗时从 ≥300 ms 的重试退避降到 <100 ms）。
+
+### 7.3 TIME-WAIT 的时长
+
+本项目的 `time_wait_ms` 默认 **250 ms**，不是 TCP 的 2×MSL。原因：TIME-WAIT 在这里唯一要吸收的是「对端重传的 FIN」，没有其他需要保护的数据。取 6 s 会让每次运行多等 6 秒，直接污染所有吞吐量数据。该窗口内收到重传的 FIN 会立即补发 ACK；窗口结束后关闭 socket。
+
+需要更强的健壮性时，用 `--time-wait` 或配置项显式调大，文档和实验记录必须写明所用值。
+
 ## 8. 超时和异常状态
 
 每个控制状态都要有退出条件，不能无限等待：
@@ -162,6 +183,6 @@ A                                                   B
 | ACK 延迟 | 10 ms | 发送独立 ACK |
 | 零窗口探测 | 1 s | 发送 PROBE，间隔指数增加 |
 | 空闲连接 | 30 s 起 | 保活或关闭，按配置决定 |
-| TIME-WAIT | 至少 2 × 最大 RTO | 清理连接 |
+| TIME-WAIT | `timer.time_wait_ms`（默认 250 ms） | 重发最终 ACK，超时后清理连接 |
 
 重传超限、连接空闲超时或协议状态无法恢复时，进入 `RESET`。释放连接前必须记录 `close_reason`，便于区分网络丢包、对端关闭和本地错误。

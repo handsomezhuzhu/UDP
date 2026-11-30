@@ -67,11 +67,12 @@
 | I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-10 | 延迟 ACK 传输 | 20 ms 延迟下传输成功、无多余超时，且 ACK 数少于 DATA 数 | `test_delayed_ack.py` |
 | I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
-| I-CLOSE-02 | 同时关闭 | 双端在有限时间内退出并关闭 socket | `test_flow_control.py` |
+| I-CLOSE-02 | 同时关闭 | 双端先互认 FIN 再进 `TIME-WAIT`，一个往返内完成 | `test_flow_control.py` |
+| I-CLOSE-03 | TIME-WAIT 内重传 FIN | 关窗前的重复 FIN 会收到新的 ACK | `test_flow_control.py` |
 | I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | `test_flow_control.py` |
 | I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 或窗口更新恢复 | `test_flow_control.py` |
 
-上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）也有用例：两侧同时 `close()` 时都收不到自己 FIN 的 ACK，会退化为重试耗尽，测试断言的是「有限时间内结束且两端 socket 都已关闭」，而不是优雅的四次挥手。这一点必须在报告里如实说明，不能声称实现了完整的 TIME-WAIT 流程。
+上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）与 `I-CLOSE-03`（TIME-WAIT 内重传 FIN）也有用例。同时关闭必须先确认对端的 FIN 再等自己的 ACK；测试断言一个往返内完成（<300 ms），而重试退避至少要 3×100 ms。TIME-WAIT 时长默认 250 ms 并在文档中说明了它不是 TCP 的 2×MSL，报告应如实引用这两个数字。
 
 ### 2.3 测试命令
 
