@@ -139,6 +139,13 @@ def main(argv: list[str] | None = None) -> int:
         args.time_wait = config.timer.time_wait_ms / 1000.0
     cc = args.cc or config.congestion.algorithm
     options = _options(config, args.mode, cc)
+    # The handshake previously used the hard-coded 5 x 0.2 s default, which
+    # is only one second of tolerance: with 10% packet corruption the SYN or
+    # SYN-ACK was lost often enough that a perfectly healthy pair never met.
+    # Derive the budget from the configured retransmission limit and initial
+    # RTO so the handshake is as resilient as the data phase.
+    handshake_retries = max(5, config.transport.max_retransmissions)
+    handshake_timeout = max(0.2, config.timer.initial_rto_ms / 1000.0)
     summaries: list[dict] = []
     started_at = time.monotonic()
 
@@ -150,9 +157,18 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.role == "A":
                 assert args.peer is not None
-                connection.connect(args.peer, options=options)
+                connection.connect(
+                    args.peer,
+                    options=options,
+                    retries=handshake_retries,
+                    timeout=handshake_timeout,
+                )
             else:
-                connection.accept(options=options)
+                connection.accept(
+                    options=options,
+                    retries=handshake_retries,
+                    timeout=handshake_timeout,
+                )
 
             # A single transfer session handles both directions at once, so
             # passing --input and --output on both sides performs a
