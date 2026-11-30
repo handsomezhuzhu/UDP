@@ -30,6 +30,7 @@ class ConnectionState(str, Enum):
     FIN_WAIT_1 = "FIN-WAIT-1"
     FIN_WAIT_2 = "FIN-WAIT-2"
     CLOSE_WAIT = "CLOSE-WAIT"
+    CLOSING = "CLOSING"
     LAST_ACK = "LAST-ACK"
     TIME_WAIT = "TIME-WAIT"
     RESET = "RESET"
@@ -243,8 +244,29 @@ class Connection:
             self.state = ConnectionState.RESET
             raise HandshakeError("passive connection retries exhausted")
 
-    def close(self, timeout: float = 0.2, retries: int = 5) -> None:
-        """Close the control connection after the handshake stage."""
+    def close(
+        self,
+        timeout: float = 0.2,
+        retries: int = 5,
+        time_wait: float = 0.0,
+    ) -> None:
+        """Close the connection with a FIN exchange.
+
+        Handles the three cases the state machine documents:
+
+        * normal close: the peer acknowledges our FIN and we are done;
+        * the peer's FIN arrives while we are in ``FIN-WAIT-1`` (simultaneous
+          close): acknowledge it, move to ``CLOSING`` and keep waiting for the
+          ACK of our own FIN instead of treating it as a lost packet;
+        * the peer already closed and keeps retransmitting: answer every FIN
+          with an ACK so it can finish too.
+
+        ``time_wait`` holds the socket open briefly after the exchange so a
+        retransmitted FIN still gets an answer. It defaults to zero because a
+        multi-second delay on every run would distort the transfer timings;
+        pass ``config.timer.time_wait_ms / 1000`` when the extra robustness is
+        wanted.
+        """
 
         if self.state is not ConnectionState.ESTABLISHED:
             self.sock.close()
@@ -253,6 +275,7 @@ class Connection:
 
         fin_sequence = self.send_next
         self.state = ConnectionState.FIN_WAIT_1
+        acknowledged = False
         for _ in range(retries):
             self._send(
                 Packet(
@@ -268,9 +291,57 @@ class Connection:
                 continue
             if packet.flags & FLAG_RST:
                 break
-            if packet.flags & FLAG_ACK and packet.ack_number == add(fin_sequence):
+            if packet.flags & FLAG_FIN:
+                # Simultaneous close: confirm the peer's FIN first, otherwise
+                # it retransmits forever while we wait for our own ACK.
+                if packet.sequence_number == self.receive_next:
+                    self.receive_next = add(self.receive_next)
+                self.state = ConnectionState.CLOSING
+                self._send(
+                    Packet(
+                        flags=FLAG_ACK,
+                        connection_id=self.connection_id,
+                        sequence_number=fin_sequence,
+                        ack_number=self.receive_next,
+                    )
+                )
+            if (
+                packet.flags & FLAG_ACK
+                and not packet.flags & FLAG_FIN
+                and packet.ack_number == add(fin_sequence)
+            ):
+                acknowledged = True
                 self.state = ConnectionState.TIME_WAIT
                 break
+            if (
+                packet.flags & FLAG_ACK
+                and packet.flags & FLAG_FIN
+                and packet.ack_number == add(fin_sequence)
+            ):
+                # The peer's FIN also carried the ACK of our FIN.
+                acknowledged = True
+                self.state = ConnectionState.TIME_WAIT
+                break
+
+        if acknowledged and time_wait > 0:
+            deadline = time.monotonic() + time_wait
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    packet = self._receive(time.monotonic() + min(remaining, 0.2))
+                except (HandshakeError, socket.timeout):
+                    continue
+                if packet.flags & FLAG_FIN:
+                    self._send(
+                        Packet(
+                            flags=FLAG_ACK,
+                            connection_id=self.connection_id,
+                            sequence_number=fin_sequence,
+                            ack_number=add(packet.sequence_number),
+                        )
+                    )
 
         self.sock.close()
         self.state = ConnectionState.CLOSED
