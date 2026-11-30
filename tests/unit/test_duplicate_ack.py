@@ -121,5 +121,25 @@ class DuplicateAckCountingTests(unittest.TestCase):
         self.assertEqual(session.fast_retransmitted_for, 10)
 
 
+    def test_no_duplicate_counting_without_outstanding_data(self) -> None:
+        """A stale ACK with an empty window must not trigger a retransmit.
+
+        Every ACK carries ack_number == send_base once the window drains, so
+        counting them would make the sender retransmit data that is already
+        acknowledged.
+        """
+
+        session, _ = self._session()
+        # Nothing queued and nothing outstanding.
+        self.assertEqual(session.sender.outstanding, {})
+        for _ in range(3):
+            session._on_ack(
+                Packet(FLAG_ACK, 91, 1, 10, receive_window=65536), 0.1
+            )
+
+        self.assertEqual(session.duplicate_acks, 0)
+        self.assertIsNone(session.fast_retransmitted_for)
+
+
 if __name__ == "__main__":
     unittest.main()

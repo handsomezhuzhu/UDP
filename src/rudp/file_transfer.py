@@ -745,8 +745,18 @@ class TransferSession:
         # reset the counter before it could reach three, so fast retransmit
         # never fired in selective-repeat mode - which silently made Tahoe and
         # Reno identical and left recovery entirely to timeouts.
+        #
+        # RFC 5681 also requires outstanding data: with an empty window every
+        # stale or duplicated ACK still carries ack_number == send_base, so
+        # counting those would trigger bogus retransmits of data that is
+        # already acknowledged.
         advanced = self.sender.send_base != send_base_before
-        if not advanced and packet.ack_number == send_base_before:
+        has_outstanding = bool(self.sender.outstanding)
+        if (
+            not advanced
+            and has_outstanding
+            and packet.ack_number == send_base_before
+        ):
             self.duplicate_acks += 1
             if (
                 self.duplicate_acks == 3
