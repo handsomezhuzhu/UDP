@@ -95,6 +95,16 @@ def main(argv: list[str] | None = None) -> int:
         help="per-FIN timeout in seconds (default: 0.2)",
     )
     parser.add_argument(
+        "--time-wait",
+        type=float,
+        default=None,
+        help=(
+            "keep the socket open this many seconds after the FIN exchange "
+            "so a retransmitted FIN is still acknowledged "
+            "(default: timer.time_wait_ms from the config)"
+        ),
+    )
+    parser.add_argument(
         "--read-delay-ms",
         type=int,
         default=None,
@@ -118,11 +128,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--output must be a file path, not a directory")
     if args.read_delay_ms is not None and not 0 <= args.read_delay_ms <= 60000:
         parser.error("--read-delay-ms must be between 0 and 60000")
+    if args.time_wait is not None and not 0 <= args.time_wait <= 60:
+        parser.error("--time-wait must be between 0 and 60 seconds")
 
     try:
         config = load(args.config)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         parser.error(f"could not load config: {error}")
+    if args.time_wait is None:
+        args.time_wait = config.timer.time_wait_ms / 1000.0
     cc = args.cc or config.congestion.algorithm
     options = _options(config, args.mode, cc)
     summaries: list[dict] = []
@@ -176,7 +190,11 @@ def main(argv: list[str] | None = None) -> int:
                         metrics.write_trace(trace)
         finally:
             try:
-                connection.close(timeout=args.close_timeout, retries=3)
+                connection.close(
+                    timeout=args.close_timeout,
+                    retries=3,
+                    time_wait=args.time_wait,
+                )
             except OSError:
                 sock.close()
 

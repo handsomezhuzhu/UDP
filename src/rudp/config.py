@@ -25,7 +25,10 @@ class TimerConfig:
     min_rto_ms: int = 200
     max_rto_ms: int = 3000
     ack_delay_ms: int = 0
-    time_wait_ms: int = 6000
+    # Post-FIN linger. This is not TCP's 2*MSL: the only thing TIME-WAIT has
+    # to absorb here is a retransmitted FIN, so a fraction of a second is
+    # enough and a multi-second wait would distort every measured run.
+    time_wait_ms: int = 250
     linger_ms: int = 1500
 
 
@@ -92,6 +95,8 @@ def _validate(config: Config) -> Config:
         raise ValueError("ack_delay_ms must be smaller than min_rto_ms")
     if config.timer.time_wait_ms < 0:
         raise ValueError("time_wait_ms cannot be negative")
+    if config.timer.time_wait_ms > 60000:
+        raise ValueError("time_wait_ms must not exceed 60000")
     if not 0 <= config.timer.linger_ms <= 60000:
         raise ValueError("linger_ms must be between 0 and 60000")
     if config.congestion.initial_cwnd_packets < 1:

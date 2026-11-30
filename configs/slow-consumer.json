@@ -12,7 +12,7 @@
     "min_rto_ms": 200,
     "max_rto_ms": 3000,
     "ack_delay_ms": 0,
-    "time_wait_ms": 6000,
+    "time_wait_ms": 250,
     "linger_ms": 1500
   },
   "congestion": {
