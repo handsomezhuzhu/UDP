@@ -302,121 +302,19 @@ on_in_order_data(now):
 
 ACK 不能因为延迟策略丢失：`ack_deadline` 参与 `next_wait()` 的计算，事件循环最迟在到期时发送；等待窗口结束进入 `linger` 阶段前也会先把挂起的 ACK 冲刷出去，否则传输的最后一个 `FILE_END` 会等到对端重传。配置校验要求 `ack_delay_ms < min_rto_ms`，避免延迟本身就触发重传。
 
-延迟 ACK 的收益取决于 RTT 与延迟的相对大小，本仓库的实测结果可以直接写进报告：
+延迟 ACK 的收益取决于**瓶颈到底是什么**。本仓库在精确时钟下重复 6 次的实测结果：
 
-| 链路 | 立即 ACK | 40 ms 延迟 ACK | 现象 |
-| --- | ---: | ---: | --- |
-| 本机回环（RTT ≈ 0） | 17.5 MB/s，ACK/DATA = 1.00 | 8.7 MB/s，ACK/DATA = 0.51 | ACK 减半，但延迟成了瓶颈，吞吐量腰斩 |
-| 40 ms 单向时延 | 27.9 KB/s，ACK/DATA = 1.01 | 27.8 KB/s，ACK/DATA = 0.60 | ACK 减少 40%，吞吐量几乎不变 |
+| 链路 | 立即 ACK | 40 ms 延迟 ACK | 结论 |
+| --- | --- | --- | --- |
+| 本机回环，256 KiB | 20.7 MB/s，226 个 ACK | 23.4 MB/s，114 个 ACK | ACK 减半，吞吐量反升约 13% |
+| 40 ms 单向时延，128 KiB | 27.9 KB/s，115 个 ACK | 27.8 KB/s，68 个 ACK | 吞吐量不变（−0.3%），ACK 减少 40% |
 
-结论：延迟 ACK 的收益在「延迟远小于 RTT」的链路上才体现；在回环这种 RTT 接近零的环境里，它只会推迟窗口推进。实验中必须注明所用链路，否则「延迟 ACK 减少 ACK 数量」这一结论无法解释吞吐量的变化。
+解释：
 
-### 6.2 三个重复 ACK
+- **回环**：`sendto`/`recvfrom` 的系统调用开销是瓶颈，而回环 RTT 只有微秒级，40 ms 的 ACK 延迟被后续 DATA 立刻填充，实际并不阻塞窗口推进。少发一半 ACK 就等于少一半系统调用，因此更快。
+- **高时延**：RTT 本身就是瓶颈，ACK 延迟被 RTT 淹没，吞吐量不变；但 ACK 数量确实减少 40%，在带宽受限或按包计费的链路上有实际意义。
 
-判断依据只有一个：**累计 ACK 是否推进**。凡是 `ack_number` 与当前 `send_base` 相同、且没有推进 `send_base` 的 ACK，都计为一个重复 ACK，无论它的 SACK 位图是否报告了新的乱序数据。
-
-这一点容易写错。若把「SACK 有新进展」当成「有新数据被确认」而清零计数，计数器永远到不了 3，快速重传一次也不会触发，重传全部退化为等超时。本仓库早期版本正是如此，导致：
-
-| 现象 | 后果 |
-| --- | --- |
-| `fast_retransmits` 恒为 0 | Tahoe 与 Reno 的实测结果完全相同，因为两者唯一的差异就是快速重传后的处理 |
-| 恢复完全依赖 RTO | 5% 丢包下 SR 吞吐量只有 154 KB/s，修复后为 558 KB/s |
-
-修复后同一 ACK 签名只允许触发一次快速重传（`fast_retransmitted_for` 记住已重传的 `ack_number`），避免重复 ACK 引起重传风暴。
-
-当发送方连续收到三个携带相同 `ack_number` 的 ACK 时，判断累计 ACK 对应的下一个报文可能丢失：
-
-1. 重传 `ack_number` 对应的未确认报文。
-2. 调用拥塞控制的快速重传事件。
-3. 清零重复 ACK 计数，等待 ACK 推进。
-4. 同一个 `ack_number` 在没有新进展时不能无限触发快速重传。
-
-SR 中如果 SACK 已经明确指出更早缺口，优先重传最早未确认且没有被确认的报文。
-
-## 7. RTT、RTO 和 Karn 算法
-
-### 7.1 RTT 样本
-
-发送方只使用“未被重传报文”的确认来更新 RTT。若报文发生过重传，收到它的 ACK 时不采集 RTT 样本，这就是 Karn 算法，避免无法判断 ACK 对应哪一次发送。
-
-### 7.2 平滑估计
-
-第一次有效样本为 `R` 时：
-
-```text
-SRTT = R
-RTTVAR = R / 2
-RTO = SRTT + 4 * RTTVAR
-```
-
-后续样本为 `R` 时：
-
-```text
-RTTVAR = (1 - beta) * RTTVAR + beta * abs(SRTT - R)
-SRTT = (1 - alpha) * SRTT + alpha * R
-RTO = SRTT + 4 * RTTVAR
-```
-
-推荐 `alpha = 1/8`、`beta = 1/4`，并限制：
-
-```text
-RTO_MIN = 200 ms
-RTO_MAX = 3 s
-INITIAL_RTO = 1 s
-```
-
-这些值是实验起点，不是协议正确性的前提。高延迟场景需要在报告中说明参数改变。
-
-### 7.3 指数退避
-
-超时后：
-
-```text
-RTO = min(2 * RTO, RTO_MAX)
-```
-
-确认取得新的发送进展后，再使用新的 RTT 样本恢复 RTO 估计。快速重传不必增加 RTO，除非之后发生真正超时。
-
-## 8. 流量控制
-
-接收缓存容量为 `receive_capacity`，当前已缓存字节为 `receive_buffer_bytes`：
-
-```text
-rwnd = max(receive_capacity - receive_buffer_bytes, 0)
-```
-
-接收端每次发送 ACK 时携带 `rwnd`。应用层消费缓存数据后，如果新窗口大于最近通告窗口的一半，或者从零窗口恢复，发送窗口更新 ACK。
-
-实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 保存已按序交付、但被消费者延迟处理的记录，`_buffered_bytes()` 返回 `backlog_bytes + SR 乱序缓存`，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
-
-窗口更新规则为：
-
-```text
-if previous_rwnd == 0 and rwnd > 0:          send_window_update()
-elif rwnd - previous_rwnd >= 2 * MSS:        send_window_update()
-```
-
-阈值取两个 MSS（本实现为 `2 * max_payload`），避免每消费一条记录就发一个 ACK。窗口更新是普通 ACK，不占序号，也不需要单独定时器。
-
-`transport.consumer_delay_ms`（CLI 为 `--read-delay-ms`）让已交付记录在 backlog 中停留指定毫秒，用来模拟「接收方应用读得慢」的实验场景；对端因此会看到 `rwnd` 收缩、甚至降到一个 MSS 以下而暂停发送。
-
-### 8.1 零窗口探测
-
-```text
-if peer_rwnd == 0 and has_more_to_send() and probe_timer.expired():
-    send PROBE | ACK with no payload
-    probe_timer.restart()
-```
-
-探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
-
-`has_more_to_send()` 的判定必须包含「本地还有未读完的文件」，不能只看发送队列：
-
-```text
-has_more_to_send = pending_queue or outstanding or (outbound file not finished)
-```
-
-原因是窗口可能在「确认了最后一个在途报文」的那个 ACK 上归零。此时 `pending_queue` 和 `outstanding` 都为空，但文件远未传完。如果探测只依赖队列非空，它会在这里停摆，而窗口更新 ACK 一旦丢失就再无补救手段，只能等到空闲超时失败。加上「文件未读完」这个条件后，探测会一直进行到对端重新开窗或传输真正结束。
+这个结果说明「延迟 ACK 一定提高吞吐量」是错的，也说明**实验必须报告所用链路**。早期版本曾记录「回环下延迟 ACK 使吞吐量腰斩」，那是用 Windows `time.monotonic()`（约 15.6 ms 分辨率）测量 15 ms 级传输产生的量化误差，不是协议行为；指标改用 `time.perf_counter()` 后该结论不成立。
 
 ## 9. 拥塞控制
 
