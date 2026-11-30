@@ -89,6 +89,15 @@ def main(argv: list[str] | None = None) -> int:
         default=0.2,
         help="per-FIN timeout in seconds (default: 0.2)",
     )
+    parser.add_argument(
+        "--read-delay-ms",
+        type=int,
+        default=None,
+        help=(
+            "hold received records for this long to simulate a slow consumer "
+            "(default: transport.consumer_delay_ms from the config)"
+        ),
+    )
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 
@@ -102,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"input file does not exist: {args.input}")
     if args.output is not None and args.output.exists() and args.output.is_dir():
         parser.error("--output must be a file path, not a directory")
+    if args.read_delay_ms is not None and not 0 <= args.read_delay_ms <= 60000:
+        parser.error("--read-delay-ms must be between 0 and 60000")
 
     try:
         config = load(args.config)
@@ -146,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
                 receive_path=args.output,
                 send_metrics=send_metrics,
                 receive_metrics=receive_metrics,
+                consumer_delay_ms=args.read_delay_ms,
             )
             for metrics in (finished_send, finished_receive):
                 if metrics is not None:
