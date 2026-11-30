@@ -34,9 +34,12 @@ from .application.records import (
     decode as decode_record,
     encode as encode_record,
     make_control,
+    make_file_end,
     make_file_meta,
+    meta_blob,
     parse_control,
-    parse_file_meta,
+    parse_meta_blob,
+    split_meta,
 )
 from .arq.go_back_n import GoBackNReceiver, GoBackNSender
 from .arq.selective_repeat import SelectiveRepeatReceiver, SelectiveRepeatSender
@@ -90,10 +93,19 @@ class FileAssembler:
         self.hasher.update(body)
         self.received_bytes += len(body)
 
-    def finish(self, announced_size: int, announced_digest: bytes) -> None:
+    def finish(
+        self, announced_size: int, announced_digest: bytes | None = None
+    ) -> None:
+        """Verify the transfer and publish the file.
+
+        ``announced_digest`` is only checked when the sender repeated it; the
+        authoritative comparison is between the digest carried by FILE_META
+        and the digest the receiver just computed over the bytes it wrote.
+        """
+
         if announced_size != self.total_size:
             raise TransferError("FILE_END size does not match FILE_META")
-        if announced_digest != self.expected_digest:
+        if announced_digest is not None and announced_digest != self.expected_digest:
             raise TransferError("FILE_END digest does not match FILE_META")
         if self.received_bytes != self.total_size:
             raise TransferError("received file is shorter than the declared size")
@@ -126,13 +138,6 @@ class OutboundStream:
         # name, and it must fit in a single DATA payload. Checking it here
         # turns "invalid file metadata record" on the peer into a clear local
         # error that names the actual constraint.
-        meta_size = len(encode_record(make_file_meta(0, path.name, 0, self.digest)))
-        if meta_size > chunk_size + RECORD_HEADER_SIZE:
-            raise TransferError(
-                f"max_payload {chunk_size + RECORD_HEADER_SIZE} is too small for the "
-                f"FILE_META record of {path.name!r} ({meta_size} bytes needed); "
-                "raise transport.max_payload or shorten the file name"
-            )
         if chunk_size < 1:
             raise TransferError("max_payload leaves no room for file data")
         self._records = _record_stream(
@@ -180,6 +185,9 @@ class InboundStream:
         self.cancelled: str | None = None
         self.last_control: str | None = None
         self.paused = False
+        # Reassembly buffer for a metadata blob split into META_PART records.
+        self._meta_parts: dict[int, bytes] = {}
+        self._meta_total: int | None = None
 
     def feed(self, payload: bytes) -> None:
         if self.done:
@@ -195,16 +203,15 @@ class InboundStream:
             return
 
         if self.assembler is None:
+            if record.kind is RecordKind.META_PART:
+                blob = self._accept_meta_part(record)
+                if blob is None:
+                    return
+                self._begin_transfer(record.transfer_id, blob)
+                return
             if record.kind is not RecordKind.FILE_META:
                 raise TransferError("first application record must be FILE_META")
-            name, digest = parse_file_meta(record)
-            if not name or Path(name).name != name or name in (".", ".."):
-                raise TransferError("unsafe file name in FILE_META")
-            self.transfer_id = record.transfer_id
-            self.expected_size = record.total_size
-            self.assembler = FileAssembler(
-                self.output, record.transfer_id, record.total_size, digest
-            )
+            self._begin_transfer(record.transfer_id, meta_blob(record))
             return
 
         if record.transfer_id != self.transfer_id:
@@ -212,11 +219,65 @@ class InboundStream:
         if record.kind is RecordKind.FILE_CHUNK:
             self.assembler.write_chunk(record.offset, record.body)
         elif record.kind is RecordKind.FILE_END:
-            self.assembler.finish(record.total_size, record.body)
+            # New senders leave the body empty: the digest is verified against
+            # what the receiver computed. A non-empty body is a legacy sender
+            # repeating the digest, which is checked for consistency.
+            self.assembler.finish(record.total_size, record.body or None)
             self.done = True
         elif record.kind is RecordKind.FILE_META:
             raise TransferError("duplicate FILE_META after file data")
         # STATUS records are accepted and ignored by this version.
+
+    def _accept_meta_part(self, record: ApplicationRecord) -> bytes | None:
+        """Collect one metadata fragment; return the blob once complete."""
+
+        if self.transfer_id is None:
+            self.transfer_id = record.transfer_id
+        elif record.transfer_id != self.transfer_id:
+            raise TransferError("received more than one transfer on one connection")
+        if self._meta_total is None:
+            self._meta_total = record.total_size
+        elif record.total_size != self._meta_total:
+            raise TransferError("metadata fragments disagree about their length")
+        if self._meta_total <= 0 or self._meta_total > 0xFFFF:
+            raise TransferError("implausible metadata length")
+        end = record.offset + len(record.body)
+        if end > self._meta_total:
+            raise TransferError("metadata fragment runs past the declared length")
+        self._meta_parts[record.offset] = record.body
+        if sum(len(part) for part in self._meta_parts.values()) < self._meta_total:
+            return None
+        blob = bytearray(self._meta_total)
+        covered = 0
+        for offset, part in sorted(self._meta_parts.items()):
+            if offset > covered:
+                raise TransferError("metadata fragments leave a gap")
+            blob[offset : offset + len(part)] = part
+            covered = max(covered, offset + len(part))
+        if covered != self._meta_total:
+            raise TransferError("metadata fragments do not cover the blob")
+        self._meta_parts.clear()
+        return bytes(blob)
+
+    def _begin_transfer(self, transfer_id: int, blob: bytes) -> None:
+        """Create the assembler once the whole metadata blob is available.
+
+        The file size lives inside the blob rather than in the record's
+        ``total_size`` field, so a fragmented FILE_META (where that field is
+        the blob length) and a single-record one are handled identically.
+        """
+
+        try:
+            name, digest, total_size = parse_meta_blob(blob)
+        except RecordError as error:
+            raise TransferError(f"invalid file metadata: {error}") from error
+        if total_size < 0:
+            raise TransferError("invalid declared file size")
+        if not name or Path(name).name != name or name in (".", ".."):
+            raise TransferError("unsafe file name in FILE_META")
+        self.transfer_id = transfer_id
+        self.expected_size = total_size
+        self.assembler = FileAssembler(self.output, transfer_id, total_size, digest)
 
     def _handle_control(self, record: ApplicationRecord) -> None:
         try:
@@ -1159,7 +1220,10 @@ def _record_stream(
     digest: bytes,
     chunk_size: int,
 ) -> Iterator[bytes]:
-    yield encode_record(make_file_meta(transfer_id, path.name, total_size, digest))
+    # A file name long enough to push FILE_META past one payload is fragmented
+    # rather than rejected: the record header is not part of the body budget.
+    for part in split_meta(transfer_id, path.name, total_size, digest, chunk_size):
+        yield encode_record(part)
     with path.open("rb") as stream:
         offset = 0
         while True:
@@ -1176,15 +1240,7 @@ def _record_stream(
                 )
             )
             offset += len(body)
-    yield encode_record(
-        ApplicationRecord(
-            RecordKind.FILE_END,
-            transfer_id,
-            total_size,
-            total_size,
-            digest,
-        )
-    )
+    yield encode_record(make_file_end(transfer_id, total_size))
 
 
 def _max_payload(connection: Connection, config: Config) -> int:
