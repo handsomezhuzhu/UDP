@@ -47,6 +47,7 @@
 | U-ACK-05 | 重复 ACK | 仅 SACK 进展的 ACK 仍计为重复；累计推进才清零；同一 `ack_number` 只触发一次快速重传（`test_duplicate_ack.py`） |
 | U-APP-02 | 应用记录 | CONTROL 命令编解码往返；空 Body、未知命令、错误类型均被拒绝（`test_control_records.py`） |
 | U-APP-03 | 应用记录 | 收到 CANCEL 立即失败并删除临时文件；STATUS 接受但忽略（`test_control_records.py`） |
+| U-APP-04 | 应用记录 | 元数据超过一个 payload 时切成 META_PART，拼接后大小与摘要不变（`test_file_transfer.py`） |
 | U-FAULT-01 | 故障注入 | 全丢包率不发包、重复与乱序顺序正确（`test_fault_injector.py`） |
 | U-METRIC-01 | 指标 | 摘要含吞吐量与 RTT 统计，可落盘（`test_metrics.py`） |
 | U-CONF-01 | 配置 | 合法配置加载、非法参数与 BOM 处理（`test_config.py`） |
@@ -78,6 +79,7 @@
 | I-FLOW-04 | 暂停与恢复 | `PAUSE` 后发送端字节数停止增长，`RESUME` 后传完且哈希一致 | `test_pause_resume.py` |
 | I-FLOW-05 | 接收缓存恰好一个记录 | 发送方被「窗口装不下下一条记录」阻塞时靠探测/窗口更新恢复，不等到空闲超时 | `test_tiny_window.py` |
 | I-DATA-11 | 报文损坏 | 25% 损坏率下握手仍能建立并完成传输，坏包计入 `checksum_errors` 且不交付 | `test_corruption.py` |
+| I-DATA-12 | 极小 payload | `max_payload = 43` 时元数据分片、文件仍能完整传输（`test_windowed_transfer.py`） |
 | I-CONN-04 | 重复 SYN-ACK | 已建立后再收到 SYN-ACK 会重发最终 ACK | `test_corruption.py` |
 | I-CONN-05 | 一个监听 socket 服务多连接 | `close(close_socket=False)` 后 socket 仍可用 | `test_listener_reuse.py` |
 | I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
