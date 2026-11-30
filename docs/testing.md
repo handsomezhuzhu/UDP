@@ -76,6 +76,7 @@
 | I-ERR-01 | 本地配置错误 | 发送端建不起传输时发 RST，对端立刻失败而不是等空闲超时 | `test_windowed_transfer.py` |
 | I-ERR-02 | 重传上限触发 | 发送 3 次 RST，对端在毫秒级失败并收到原因，而不是等空闲超时 | `test_failure_propagation.py` |
 | I-FLOW-04 | 暂停与恢复 | `PAUSE` 后发送端字节数停止增长，`RESUME` 后传完且哈希一致 | `test_pause_resume.py` |
+| I-FLOW-05 | 接收缓存恰好一个记录 | 发送方被「窗口装不下下一条记录」阻塞时靠探测/窗口更新恢复，不等到空闲超时 | `test_tiny_window.py` |
 | I-DATA-11 | 报文损坏 | 25% 损坏率下握手仍能建立并完成传输，坏包计入 `checksum_errors` 且不交付 | `test_corruption.py` |
 | I-CONN-04 | 重复 SYN-ACK | 已建立后再收到 SYN-ACK 会重发最终 ACK | `test_corruption.py` |
 | I-CONN-05 | 一个监听 socket 服务多连接 | `close(close_socket=False)` 后 socket 仍可用 | `test_listener_reuse.py` |
@@ -98,6 +99,23 @@ python -m unittest discover -s tests -v
 ```
 
 集成测试全部使用真实 `127.0.0.1` UDP socket，不依赖 mock socket。故障场景通过覆写 `FaultInjector.transmit` 的测试子类实现确定性丢包，不依赖随机概率。
+
+### 2.4 随机化端到端模糊测试
+
+手写用例只能覆盖事先想到的组合。`scripts/fuzz_transfer.py` 在整个配置空间里随机采样：ARQ 模式、`max_payload`、接收缓存、窗口大小、拥塞算法、ACK 延迟、消费延迟，以及丢包/ACK 丢包/重复/乱序/损坏五种故障率。它对每次运行只断言一条**必须永远成立**的不变量：
+
+1. 收到的文件与源文件逐字节相同；
+2. 两端都不抛出异常；
+3. 接收端在关闭后达到 `CLOSED`。
+
+```powershell
+$env:PYTHONPATH = "src"
+python scripts/fuzz_transfer.py --iterations 40 --seed 7
+```
+
+它的价值是真实的：第一次跑 40 次迭代就发现了 3 次失败，全部是「接收缓存刚好等于一个记录大小时传输卡到空闲超时」的死锁 —— 这是所有手写用例都没覆盖到的形状。修复后同一批种子全部通过。
+
+失败时的输出包含该次运行的完整配置（模式、payload、缓存、窗口、拥塞算法、两种延迟、五种故障率）和耗时，可以直接复制成新的回归用例。
 
 ## 3. 故障注入
 
