@@ -12,9 +12,40 @@ from rudp.application.records import (
 from rudp.file_transfer import (
     FileAssembler,
     InboundStream,
+    OutboundStream,
     TransferError,
     _record_stream,
 )
+
+
+class OutboundStreamTests(unittest.TestCase):
+    def test_metadata_must_fit_in_one_payload(self) -> None:
+        """A too-small payload must fail locally with an actionable message."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "a-very-long-file-name-for-the-test.bin"
+            source.write_bytes(b"x" * 16)
+
+            with self.assertRaises(TransferError) as caught:
+                OutboundStream(source, chunk_size=8)
+
+            message = str(caught.exception)
+            self.assertIn("max_payload", message)
+            self.assertIn("FILE_META", message)
+
+    def test_close_releases_the_input_file(self) -> None:
+        """The generator holds the file open, so close() has to run."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.bin"
+            source.write_bytes(b"x" * 4096)
+            stream = OutboundStream(source, chunk_size=512)
+            stream.next_record()
+
+            stream.close()
+
+            # On Windows an unclosed handle makes the file undeletable.
+            source.unlink()
 
 
 class FileAssemblerTests(unittest.TestCase):

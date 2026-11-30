@@ -117,6 +117,19 @@ class OutboundStream:
         self.total_size = path.stat().st_size
         self.digest = _sha256_file(path)
         self.transfer_id = secrets.randbits(32) or 1
+        # The metadata record is the one record whose size depends on the file
+        # name, and it must fit in a single DATA payload. Checking it here
+        # turns "invalid file metadata record" on the peer into a clear local
+        # error that names the actual constraint.
+        meta_size = len(encode_record(make_file_meta(0, path.name, 0, self.digest)))
+        if meta_size > chunk_size + RECORD_HEADER_SIZE:
+            raise TransferError(
+                f"max_payload {chunk_size + RECORD_HEADER_SIZE} is too small for the "
+                f"FILE_META record of {path.name!r} ({meta_size} bytes needed); "
+                "raise transport.max_payload or shorten the file name"
+            )
+        if chunk_size < 1:
+            raise TransferError("max_payload leaves no room for file data")
         self._records = _record_stream(
             path, self.transfer_id, self.total_size, self.digest, chunk_size
         )
@@ -129,7 +142,22 @@ class OutboundStream:
             return next(self._records)
         except StopIteration:
             self.finished = True
+            self.close()
             return None
+
+    def close(self) -> None:
+        """Release the underlying file handle.
+
+        The generator keeps the file open between yields, so a failed or
+        abandoned transfer would hold the handle until garbage collection -
+        on Windows that is enough to make the file undeletable for the rest of
+        the process.
+        """
+
+        records = self._records
+        if records is not None:
+            records.close()
+            self._records = None
 
 
 class InboundStream:
@@ -368,6 +396,11 @@ class TransferSession:
                 self._on_timers(time.monotonic())
         finally:
             self._flush_held_datagram()
+            # Release the input file even on the success path: the generator
+            # holds it open between yields and would otherwise keep the source
+            # file locked until the session is collected.
+            if self.outbound is not None:
+                self.outbound.close()
             self.connection.sock.settimeout(None)
 
     def _flush_held_datagram(self) -> None:
@@ -889,8 +922,29 @@ class TransferSession:
             self.receive_metrics.finish()
 
     def abort(self) -> None:
+        if self.outbound is not None:
+            self.outbound.close()
         if self.inbound is not None:
             self.inbound.abort()
+
+    def notify_peer(self, error: BaseException) -> None:
+        """Send a best-effort RST so the peer stops waiting."""
+
+        if self.connection.peer is None:
+            return
+        reason = f"{type(error).__name__}: {error}".encode("utf-8")[:200]
+        try:
+            self.connection._send(
+                Packet(
+                    flags=FLAG_RST,
+                    connection_id=self.connection.connection_id,
+                    sequence_number=self.connection.send_next,
+                    ack_number=self.connection.receive_next,
+                    payload=reason,
+                )
+            )
+        except OSError:
+            pass
 
 
 def _resolve_output_path(output: Path) -> Path:
@@ -980,16 +1034,21 @@ def transfer(
         receive_metrics=receive_metrics,
         consumer_delay_ms=consumer_delay_ms,
     )
-    if send_path is not None:
-        session.send_file(send_path)
-    if receive_path is not None:
-        session.receive_file(receive_path)
     if send_path is None and receive_path is None:
         raise TransferError("transfer needs a send path, a receive path, or both")
     try:
+        if send_path is not None:
+            session.send_file(send_path)
+        if receive_path is not None:
+            session.receive_file(receive_path)
         session.run(timeout=timeout)
-    except Exception:
+    except Exception as error:
         session.abort()
+        # Tell the peer why the transfer stopped. Without this the other end
+        # keeps waiting for data that will never arrive and only fails after
+        # its idle timeout, which looks like a network fault rather than a
+        # local configuration error (e.g. a payload too small for FILE_META).
+        session.notify_peer(error)
         raise
     return session.send_metrics, session.receive_metrics
 
