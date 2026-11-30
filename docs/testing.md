@@ -70,6 +70,8 @@
 | I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-10 | 延迟 ACK 传输 | 20 ms 延迟下传输成功、无多余超时，且 ACK 数少于 DATA 数 | `test_delayed_ack.py` |
 | I-ERR-01 | 本地配置错误 | 发送端建不起传输时发 RST，对端立刻失败而不是等空闲超时 | `test_windowed_transfer.py` |
+| I-DATA-11 | 报文损坏 | 25% 损坏率下握手仍能建立并完成传输，坏包计入 `checksum_errors` 且不交付 | `test_corruption.py` |
+| I-CONN-04 | 重复 SYN-ACK | 已建立后再收到 SYN-ACK 会重发最终 ACK | `test_corruption.py` |
 | I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
 | I-CLOSE-02 | 同时关闭 | 双端先互认 FIN 再进 `TIME-WAIT`，一个往返内完成 | `test_flow_control.py` |
 | I-CLOSE-03 | TIME-WAIT 内重传 FIN | 关窗前的重复 FIN 会收到新的 ACK | `test_flow_control.py` |
@@ -165,6 +167,8 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 | 延迟 ACK | `T5-delayed-ack` | `configs/delayed-ack.json` | SR / Reno | 256 KiB |
 | 慢接收方 | `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB |
 | 双向同时传输 | `T8-duplex` | `configs/loss-1pct.json` | SR / Reno | 128 KiB |
+
+`configs/corrupt-10pct.json` 覆盖 10% 报文损坏场景（CRC 必定失败），用于验证「坏包不交付、靠重传恢复」，是唯一会让握手也丢包的场景。
 
 **矩阵设计原则**：早期版本把 `T2-loss-5pct-gbn` 设成 GBN+Tahoe、`T2-loss-5pct-sr` 设成 SR+Reno，一次改了两个自变量，差异无法归因。现在 ARQ 对比固定拥塞算法为 Reno，拥塞控制对比固定 ARQ 为 SR。
 
