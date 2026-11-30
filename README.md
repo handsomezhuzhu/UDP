@@ -4,9 +4,9 @@
 
 项目不使用 TCP、QUIC 或任何第三方可靠传输库，也不通过函数调用或共享内存模拟网络传输；所有可靠性逻辑都运行在真实 UDP 数据报之上。
 
-- 当前版本：`0.6.0`
+- 当前版本：`0.7.0`
 - 语言与依赖：Python 3.10+，只使用标准库
-- 测试：101 个单元/集成测试，全部基于真实回环 UDP socket
+- 测试：142 个单元/集成测试，全部基于真实回环 UDP socket
 - 文档：[技术文档索引](docs/README.md)、[变更日志](CHANGELOG.md)
 
 ## 1. 功能一览
@@ -98,7 +98,7 @@ $env:PYTHONPATH = "src"
 python scripts/run_scenario.py --scenario T2-loss-5pct --config configs/loss-5pct.json `
     --mode sr --cc reno --size 262144 --repeats 3 --out results/raw
 
-# 场景矩阵（configs/matrix.json 定义了 10 个场景 × 3 次）
+# 场景矩阵（configs/matrix.json 定义了 16 个场景 × 3 次）
 python scripts/run_matrix.py --matrix configs/matrix.json --out results/raw
 
 # 汇总为 CSV 并打印吞吐量统计
