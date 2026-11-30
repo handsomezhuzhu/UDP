@@ -84,6 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path)
     parser.add_argument("--log", type=Path, help="write a JSON run summary here")
     parser.add_argument(
+        "--trace",
+        type=Path,
+        help="write the cwnd/rwnd window series as CSV (one file per direction)",
+    )
+    parser.add_argument(
         "--close-timeout",
         type=float,
         default=0.2,
@@ -162,6 +167,13 @@ def main(argv: list[str] | None = None) -> int:
             for metrics in (finished_send, finished_receive):
                 if metrics is not None:
                     summaries.append(metrics.summary())
+                    if args.trace is not None:
+                        trace = args.trace
+                        if metrics is finished_receive and finished_send is not None:
+                            trace = trace.with_name(
+                                f"{trace.stem}-receive{trace.suffix}"
+                            )
+                        metrics.write_trace(trace)
         finally:
             try:
                 connection.close(timeout=args.close_timeout, retries=3)

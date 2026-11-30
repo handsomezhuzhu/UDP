@@ -203,22 +203,37 @@ role,mode,cc,duration_ms,bytes_total,bytes_delivered,goodput_bytes_per_s,
 bytes_sent,bytes_received,data_packets_sent,data_packets_received,
 ack_packets_sent,ack_packets_received,retransmissions,fast_retransmits,
 timeouts,duplicate_data,out_of_order,checksum_errors,unknown_packets,
-rwnd_min,rwnd_max,cwnd_min,cwnd_max,rtt_avg_ms,rtt_min_ms,rtt_max_ms,rtt_samples
+rwnd_min,rwnd_max,cwnd_min,cwnd_max,rtt_avg_ms,rtt_min_ms,rtt_max_ms,
+rtt_samples,window_samples
 ```
 
 `scripts/run_scenario.py` 在此之上再记录 `run_id`、场景名、随机种子、输入/输出 SHA-256、A/B 两端返回码与 stderr，写入 `results/raw/<run_id>/summary.json`。`scripts/summarize_results.py` 把全部摘要归并成 31 列的 CSV。
 
+### 5.4 窗口时间序列
+
+最小值和最大值画不出 `cwnd`—时间曲线，因此 `--trace` 会额外输出窗口序列 CSV：
+
+```text
+elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes
+0.000,4800,4096,64
+125.000,8464,4096,1200
+```
+
+采样在每次发送尝试之后进行（此时 `flight_bytes` 才有意义），间隔 10 ms、上限 4000 点。使用 `--cc none` 时没有拥塞窗口，`cwnd_bytes` 恒为 0、`cwnd_min/cwnd_max` 保持为空，避免把接收缓存容量伪装成拥塞窗口。`scripts/run_scenario.py` 默认对 A、B 两端都开启 trace，双向运行时接收方向写到 `*-receive.csv`，避免覆盖；绘图脚本同时匹配两种文件名。
+
+`scripts/plot_windows.py --input results/raw --output results/figures` 把每份 CSV 渲染成一张独立 SVG（不依赖任何第三方绘图库），可直接嵌入报告 PDF。
+
 ## 6. 对比实验
 
-报告至少包含下列图表或表格：
+report 至少包含下列图表或表格：
 
 1. 停等、GBN、SR 在 T0、T1、T2 下的完成时间和有效吞吐量。
 2. GBN 与 SR 在相同丢包序列下的重传字节数。
-3. Tahoe 与 Reno 的 `cwnd`—时间曲线。
+3. Tahoe 与 Reno 的 `cwnd`—时间曲线（T2 场景 `cwnd` 指标已有，曲线由 `scripts/plot_windows.py` 生成）。
 4. 不同 `window_packets` 对吞吐量和缓存占用的影响。
-5. 不同 `receive_buffer_bytes` 对 `rwnd` 和发送速率的影响。
-6. 不同延迟下自适应 RTO 的变化。
-7. 双向同时发送时两个方向的 goodput 和重传率。
+5. 不同 `receive_buffer_bytes` 对 `rwnd` 和发送速率的影响（T7 慢消费者场景即为此设计）。
+6. 不同延迟下自适应 RTO 的变化（T3 高时延场景）。
+7. 双向同时发送时两个方向的 goodput 和重传率（T8 场景）。
 
 对比实验必须固定文件、Payload 大小、随机种子和网络条件，只改变待比较的协议参数。
 
@@ -262,9 +277,9 @@ rwnd_min,rwnd_max,cwnd_min,cwnd_max,rtt_avg_ms,rtt_min_ms,rtt_max_ms,rtt_samples
 
 ```text
 results/
-├─ raw/          每次运行一个子目录：input.bin、a.json、b.json、summary.json
+├─ raw/          每次运行一个子目录：input.bin、a.json、b.json、a-window.csv、b-window.csv、summary.json
 ├─ tables/       summarize_results.py 生成的 summary.csv
-├─ figures/      曲线和对比图（由报告阶段生成）
+├─ figures/      plot_windows.py 生成的 SVG 窗口曲线
 └─ README.md     实验环境、命令和结果说明
 ```
 

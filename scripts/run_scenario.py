@@ -60,6 +60,7 @@ def _endpoint_command(
     log: Path,
     input_path: Path | None,
     output_path: Path | None,
+    trace_path: Path | None = None,
 ) -> list[str]:
     command = [
         sys.executable,
@@ -83,6 +84,8 @@ def _endpoint_command(
     ]
     if peer_port is not None:
         command += ["--peer", f"127.0.0.1:{peer_port}"]
+    if trace_path is not None:
+        command += ["--trace", str(trace_path)]
     if input_path is not None:
         command += ["--input", str(input_path)]
     if output_path is not None:
@@ -116,6 +119,8 @@ def run_once(
     b_port = free_udp_port()
     b_log = run_dir / "b.json"
     a_log = run_dir / "a.json"
+    a_trace = run_dir / "a-window.csv"
+    b_trace = run_dir / "b-window.csv"
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(SRC_DIR)
 
@@ -129,6 +134,7 @@ def run_once(
         b_log,
         reverse_path if duplex else None,
         output_b_path,
+        trace_path=b_trace,
     )
     a_command = _endpoint_command(
         "A",
@@ -140,6 +146,7 @@ def run_once(
         a_log,
         input_path,
         output_a_path if duplex else None,
+        trace_path=a_trace,
     )
 
     started = time.monotonic()
