@@ -39,6 +39,18 @@ class SelectiveRepeatSender:
         self.pending: list[bytes] = []
         self.outstanding: dict[int, SelectiveSegment] = {}
         self.retransmissions = 0
+        self.last_acked_bytes = 0
+        self.last_acked_segments: list[SelectiveSegment] = []
+
+    @property
+    def in_flight_bytes(self) -> int:
+        """Return bytes that are neither cumulatively nor selectively ACKed."""
+
+        return sum(
+            len(segment.packet.payload)
+            for segment in self.outstanding.values()
+            if not segment.acknowledged
+        )
 
     def queue(self, data: bytes) -> None:
         if not data:
@@ -48,16 +60,31 @@ class SelectiveRepeatSender:
             for offset in range(0, len(data), self.max_payload)
         )
 
-    def poll_new_packets(self, now: float | None = None) -> list[Packet]:
+    def poll_new_packets(
+        self,
+        now: float | None = None,
+        *,
+        ack_number: int = 0,
+        receive_window: int = 0,
+        sack_bitmap: int = 0,
+        max_bytes: int | None = None,
+    ) -> list[Packet]:
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes cannot be negative")
         now = time.monotonic() if now is None else now
         packets: list[Packet] = []
         while self.pending and len(self.outstanding) < self.window_packets:
-            payload = self.pending.pop(0)
+            payload = self.pending[0]
+            if max_bytes is not None and self.in_flight_bytes + len(payload) > max_bytes:
+                break
+            self.pending.pop(0)
             packet = Packet(
                 flags=FLAG_DATA | FLAG_ACK,
                 connection_id=self.connection_id,
                 sequence_number=self.send_next,
-                ack_number=0,
+                ack_number=ack_number,
+                sack_bitmap=sack_bitmap,
+                receive_window=receive_window,
                 payload=payload,
             )
             self.outstanding[self.send_next] = SelectiveSegment(packet, now, now)
@@ -68,6 +95,8 @@ class SelectiveRepeatSender:
     def on_ack(self, ack_number: int, sack_bitmap: int = 0, now: float | None = None) -> list[int]:
         """Mark cumulative and selective acknowledgements and slide the base."""
 
+        self.last_acked_bytes = 0
+        self.last_acked_segments = []
         if before(ack_number, self.send_base):
             return []
         if before(self.send_next, ack_number):
@@ -79,6 +108,8 @@ class SelectiveRepeatSender:
             segment = self.outstanding.get(sequence)
             if segment is not None and not segment.acknowledged:
                 segment.acknowledged = True
+                self.last_acked_segments.append(segment)
+                self.last_acked_bytes += len(segment.packet.payload)
                 acknowledged.append(sequence)
             sequence = add(sequence)
 
@@ -88,12 +119,26 @@ class SelectiveRepeatSender:
                 segment = self.outstanding.get(sequence)
                 if segment is not None and not segment.acknowledged:
                     segment.acknowledged = True
+                    self.last_acked_segments.append(segment)
+                    self.last_acked_bytes += len(segment.packet.payload)
                     acknowledged.append(sequence)
 
         while self.send_base in self.outstanding and self.outstanding[self.send_base].acknowledged:
             del self.outstanding[self.send_base]
             self.send_base = add(self.send_base)
         return acknowledged
+
+    def fast_retransmit(self, now: float | None = None) -> list[Packet]:
+        """Retransmit the earliest unacknowledged segment."""
+
+        segment = self.outstanding.get(self.send_base)
+        if segment is None or segment.acknowledged:
+            return []
+        now = time.monotonic() if now is None else now
+        segment.last_sent_at = now
+        segment.retransmission_count += 1
+        self.retransmissions += 1
+        return [segment.packet]
 
     def timeout_packets(self, now: float | None = None, rto: float = 1.0) -> list[Packet]:
         now = time.monotonic() if now is None else now
@@ -107,6 +152,16 @@ class SelectiveRepeatSender:
             self.retransmissions += 1
         return packets
 
+    def next_deadline(self, rto: float) -> float | None:
+        """Return the earliest retransmission deadline among unacknowledged data."""
+
+        deadlines = [
+            segment.last_sent_at + rto
+            for segment in self.outstanding.values()
+            if not segment.acknowledged
+        ]
+        return min(deadlines) if deadlines else None
+
 
 class SelectiveRepeatReceiver:
     """Cache in-window out-of-order DATA and deliver it in order."""
@@ -117,17 +172,28 @@ class SelectiveRepeatReceiver:
         self.receive_next = initial_sequence
         self.window_packets = window_packets
         self.buffer: dict[int, bytes] = {}
+        self.buffered_bytes = 0
+        self.duplicates = 0
 
     def receive(self, packet: Packet) -> list[bytes]:
+        if not packet.flags & FLAG_DATA:
+            return []
         if before(packet.sequence_number, self.receive_next):
+            self.duplicates += 1
             return []
         if not in_window(packet.sequence_number, self.receive_next, self.window_packets):
             return []
-        self.buffer.setdefault(packet.sequence_number, packet.payload)
+        if packet.sequence_number in self.buffer:
+            self.duplicates += 1
+            return []
+        self.buffer[packet.sequence_number] = packet.payload
+        self.buffered_bytes += len(packet.payload)
 
         delivered: list[bytes] = []
         while self.receive_next in self.buffer:
-            delivered.append(self.buffer.pop(self.receive_next))
+            payload = self.buffer.pop(self.receive_next)
+            self.buffered_bytes -= len(payload)
+            delivered.append(payload)
             self.receive_next = add(self.receive_next)
         return delivered
 
