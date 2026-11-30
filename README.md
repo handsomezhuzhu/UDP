@@ -103,6 +103,9 @@ python scripts/run_matrix.py --matrix configs/matrix.json --out results/raw
 # 汇总为 CSV 并打印吞吐量统计
 python scripts/summarize_results.py --input results/raw --output results/tables/summary.csv
 
+# 按场景统计（报告表格用：均值/中位数/标准差）
+python scripts/summarize_results.py --input results/raw --aggregate results/tables/aggregate.csv
+
 # 把每份窗口序列渲染成 SVG 曲线（无第三方依赖）
 python scripts/plot_windows.py --input results/raw --output results/figures
 ```

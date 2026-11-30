@@ -207,7 +207,7 @@ rwnd_min,rwnd_max,cwnd_min,cwnd_max,rtt_avg_ms,rtt_min_ms,rtt_max_ms,
 rtt_samples,window_samples
 ```
 
-`scripts/run_scenario.py` 在此之上再记录 `run_id`、场景名、随机种子、输入/输出 SHA-256、A/B 两端返回码与 stderr，写入 `results/raw/<run_id>/summary.json`。`scripts/summarize_results.py` 把全部摘要归并成 31 列的 CSV。
+`scripts/run_scenario.py` 在此之上再记录 `run_id`、场景名、随机种子、输入/输出 SHA-256、A/B 两端返回码与 stderr，写入 `results/raw/<run_id>/summary.json`。`scripts/summarize_results.py` 把全部摘要归并成 31 列的 CSV，并用 `--aggregate`（默认 `results/tables/aggregate.csv`）按场景与角色输出三次重复的统计量：`runs`、`successes`、`goodput_mean/median/stdev`、`retransmissions_mean`、`timeouts_mean`、`rtt_avg_mean`、`cwnd_max_mean`、`rwnd_min_mean`、`wall_clock_mean`。只有一次运行时 `goodput_stdev` 留空——把单样本的标准差写成 0 会让人以为测量完全稳定。
 
 ### 5.4 窗口时间序列
 
@@ -278,7 +278,7 @@ report 至少包含下列图表或表格：
 ```text
 results/
 ├─ raw/          每次运行一个子目录：input.bin、a.json、b.json、a-window.csv、b-window.csv、summary.json
-├─ tables/       summarize_results.py 生成的 summary.csv
+├─ tables/       summarize_results.py 生成的 summary.csv 与 aggregate.csv
 ├─ figures/      plot_windows.py 生成的 SVG 窗口曲线
 └─ README.md     实验环境、命令和结果说明
 ```
