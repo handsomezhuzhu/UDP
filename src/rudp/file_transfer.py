@@ -476,7 +476,7 @@ class TransferSession:
         deadline = self.sender.next_deadline(self.rtt.rto)
         if deadline is not None:
             deadlines.append(deadline)
-        if self.peer_rwnd == 0 and (self.sender.pending or self.sender.outstanding):
+        if self.peer_rwnd == 0 and self._has_more_to_send():
             deadlines.append(self.last_probe + 1.0)
         if self.backlog:
             deadlines.append(self.backlog[0][0] + self.consumer_delay)
@@ -580,6 +580,20 @@ class TransferSession:
             return
         if self.ack_deadline is None:
             self.ack_deadline = now + self.ack_delay
+
+    def _has_more_to_send(self) -> bool:
+        """Return whether the send direction still has work of any kind.
+
+        Used by the zero-window probe so it stays armed even when the window
+        closed after the last in-flight segment was acknowledged: in that
+        state ``pending`` and ``outstanding`` are both empty, but the file has
+        not finished, so the peer's window-update ACK is the only way forward
+        and a lost update has to be recovered by a probe.
+        """
+
+        if self.sender.pending or self.sender.outstanding:
+            return True
+        return self.outbound is not None and not self.outbound.finished
 
     def _flush_new_data(self, now: float) -> bool:
         window_bytes = (
@@ -781,7 +795,7 @@ class TransferSession:
     def _on_timers(self, now: float) -> None:
         if (
             self.peer_rwnd == 0
-            and (self.sender.pending or self.sender.outstanding)
+            and self._has_more_to_send()
             and now - self.last_probe >= 1.0
         ):
             self.connection._send(

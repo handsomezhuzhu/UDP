@@ -392,13 +392,20 @@ elif rwnd - previous_rwnd >= 2 * MSS:        send_window_update()
 ### 8.1 零窗口探测
 
 ```text
-if peer_rwnd == 0 and pending_queue is not empty:
-    if probe_timer.expired():
-        send PROBE | ACK with no payload
-        probe_timer.restart()
+if peer_rwnd == 0 and has_more_to_send() and probe_timer.expired():
+    send PROBE | ACK with no payload
+    probe_timer.restart()
 ```
 
 探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
+
+`has_more_to_send()` 的判定必须包含「本地还有未读完的文件」，不能只看发送队列：
+
+```text
+has_more_to_send = pending_queue or outstanding or (outbound file not finished)
+```
+
+原因是窗口可能在「确认了最后一个在途报文」的那个 ACK 上归零。此时 `pending_queue` 和 `outstanding` 都为空，但文件远未传完。如果探测只依赖队列非空，它会在这里停摆，而窗口更新 ACK 一旦丢失就再无补救手段，只能等到空闲超时失败。加上「文件未读完」这个条件后，探测会一直进行到对端重新开窗或传输真正结束。
 
 ## 9. 拥塞控制
 

@@ -160,6 +160,54 @@ class FlowControlIntegrationTests(unittest.TestCase):
             sender_socket.close()
             receiver_socket.close()
 
+    def test_zero_window_probe_keeps_running_after_the_window_empties(self) -> None:
+        """A closed window must keep probing even with nothing queued.
+
+        The window can close on an ACK that also acknowledges our last
+        in-flight segment: the sender then has no pending and no outstanding
+        data, yet the file is unfinished. If probing depended on queued data
+        it would stop here, and a lost window-update ACK would strand the
+        transfer until the idle timeout.
+        """
+
+        receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver_socket.bind(("127.0.0.1", 0))
+        sender_socket.bind(("127.0.0.1", 0))
+        receiver_socket.settimeout(1.0)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "source.bin"
+                source.write_bytes(b"x" * 4096)
+                sender = Connection(
+                    sender_socket,
+                    peer=receiver_socket.getsockname(),
+                    connection_id=78,
+                    send_next=10,
+                    receive_next=20,
+                )
+                session = TransferSession(
+                    sender, flow_config(capacity=4096, delay_ms=0), "sr", "none"
+                )
+                session.send_file(source)
+                session.peer_rwnd = 0
+                session.last_probe = 0.0
+
+                # No pending, no outstanding segment.
+                self.assertEqual(session.sender.pending, [])
+                self.assertEqual(session.sender.outstanding, {})
+                self.assertTrue(session._has_more_to_send())
+
+                session._on_timers(time.monotonic())
+
+                datagram, _ = receiver_socket.recvfrom(2048)
+                packet = decode(datagram)
+                self.assertTrue(packet.flags & FLAG_PROBE)
+                session.abort()
+        finally:
+            sender_socket.close()
+            receiver_socket.close()
+
     def test_consumer_delay_out_of_range_is_rejected(self) -> None:
         config = flow_config(capacity=4096, delay_ms=0)
         receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
