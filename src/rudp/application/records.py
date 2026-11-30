@@ -13,6 +13,10 @@ class RecordKind(IntEnum):
     FILE_END = 3
     CONTROL = 4
     STATUS = 5
+    # Fragment of a metadata blob whose FILE_META record would not fit in one
+    # payload. ``offset`` is the byte position inside the whole blob and the
+    # last fragment is marked by ``total_size`` being the blob length.
+    META_PART = 6
 
 
 class ControlCommand(IntEnum):
@@ -91,13 +95,88 @@ def make_file_meta(transfer_id: int, name: str, size: int, digest: bytes) -> App
 
 
 def parse_file_meta(record: ApplicationRecord) -> tuple[str, bytes]:
-    if record.kind is not RecordKind.FILE_META or len(record.body) < 34:
+    if record.kind is not RecordKind.FILE_META:
         raise RecordError("invalid file metadata record")
-    name_length = struct.unpack_from("!H", record.body)[0]
-    end = 2 + name_length
-    if len(record.body) != end + 32:
+    name, digest, _ = parse_meta_blob(meta_blob(record))
+    return name, digest
+
+
+def meta_blob(record: ApplicationRecord) -> bytes:
+    """Return the metadata body as an ``8-byte size | name | digest`` blob.
+
+    The declared file size is prepended so the blob is self-contained: a
+    fragmented FILE_META replaces the record's ``total_size`` field with the
+    blob length, and the receiver still has to learn how big the file is.
+    """
+
+    if record.kind is not RecordKind.FILE_META:
+        raise RecordError("not a FILE_META record")
+    return struct.pack("!Q", record.total_size) + record.body
+
+
+def parse_meta_blob(blob: bytes) -> tuple[str, bytes, int]:
+    """Decode ``name_length | name | digest`` and the declared file size.
+
+    The size is not stored in the blob itself - it travels in the record's
+    ``total_size`` field. For a fragmented FILE_META that field instead holds
+    the blob length, so callers pass the size in separately; this helper only
+    validates the shape.
+    """
+
+    if len(blob) < 42:
+        raise RecordError("invalid file metadata record")
+    total_size = struct.unpack_from("!Q", blob)[0]
+    name_length = struct.unpack_from("!H", blob, 8)[0]
+    end = 10 + name_length
+    if len(blob) != end + 32:
         raise RecordError("invalid file metadata length")
-    return record.body[2:end].decode("utf-8"), record.body[end:]
+    return blob[10:end].decode("utf-8"), blob[end:], total_size
+
+
+def split_meta(
+    transfer_id: int,
+    name: str,
+    size: int,
+    digest: bytes,
+    max_body: int,
+) -> list[ApplicationRecord]:
+    """Encode the metadata, fragmenting it when it exceeds one payload.
+
+    Returns a single FILE_META record when it fits, otherwise a run of
+    META_PART records. The receiver concatenates the fragments by offset, so
+    the first fragment does not have to be first on the wire.
+    """
+
+    if max_body < 1:
+        raise RecordError("max_body must be positive")
+    blob = meta_blob(make_file_meta(transfer_id, name, size, digest))
+    if len(blob) <= max_body:
+        return [make_file_meta(transfer_id, name, size, digest)]
+    parts: list[ApplicationRecord] = []
+    for offset in range(0, len(blob), max_body):
+        parts.append(
+            ApplicationRecord(
+                RecordKind.META_PART,
+                transfer_id,
+                offset,
+                len(blob),
+                blob[offset : offset + max_body],
+            )
+        )
+    return parts
+
+
+def make_file_end(transfer_id: int, size: int) -> ApplicationRecord:
+    """End-of-file marker.
+
+    The digest used to be repeated in this record, which made it 53 bytes on
+    the wire and therefore impossible to send at all once ``max_payload`` was
+    small. The receiver already has to compute the SHA-256 itself - comparing
+    a value the sender computed against a value the sender sent proves
+    nothing - so the record only needs to carry the final size.
+    """
+
+    return ApplicationRecord(RecordKind.FILE_END, transfer_id, size, size, b"")
 
 
 def make_control(transfer_id: int, command: ControlCommand) -> ApplicationRecord:
