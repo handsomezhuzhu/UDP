@@ -1,0 +1,54 @@
+# 变更日志
+
+本文件记录项目的版本演进。协议语义相关变更必须同时修改 `docs/` 与测试。
+
+## v0.2.0（当前版本）
+
+### 新增
+
+- **双工传输引擎** `src/rudp/file_transfer.py`：单一事件循环同时驱动发送与接收，支持「双向同时传输」，ACK 可捎带在 DATA 报头。
+- **握手选项协商** `src/rudp/options.py`：TLV 编码 `max_payload / receive_buffer / arq_mode / cc_mode / sack_bits / window_packets`，ARQ 模式不一致时回 RST 并失败，不静默降级。
+- **RTT/RTO 估计** `src/rudp/rto.py`：RFC 6298 平滑、Karn 算法、指数退避、上下界钳制。
+- **指标系统** `src/rudp/metrics.py`：吞吐量、重传、超时、重复/乱序、`cwnd`/`rwnd`、RTT 统计，输出 JSON。
+- **GBN 接收端** `GoBackNReceiver`：显式实现「乱序丢弃、只交付 `rcv_nxt`」并统计重复/乱序。
+- **SR 接收端字节记账** `buffered_bytes`，为接收窗口通告提供真实占用。
+- **快速重传接口** `fast_retransmit()`（GBN/SR），并加「同一 ACK 签名只触发一次」门控。
+- **乱序故障注入**：扣留—释放式实现 `reorder_rate`，同步、无额外线程。
+- **linger 收尾阶段**：文件交付后继续应答重传并等待 FIN，修复末包 ACK 丢失导致的假失败。
+- **实验脚本**：`scripts/run_scenario.py`、`run_matrix.py`、`summarize_results.py`。
+- **场景配置**：`configs/reorder-10pct.json`、`configs/high-delay.json`，`configs/matrix.json` 扩展为 9 场景 × 3 次。
+- **测试**：新增选项、RTO、指标、乱序注入、GBN 接收端、SR 记账、文件重组、CLI 端到端、丢包/ACK 丢失/乱序恢复、空文件、同时双向等用例，测试总数 34 → 72。
+- **文档**：新增 `README.md`、`CHANGELOG.md`。
+
+### 变更
+
+- `--mode gbn` / `--mode sr` 由「明确报错」改为真正接入 UDP 发送路径（此前只有停等在 socket 上可用）。
+- CLI `--input` 与 `--output` 同时给出时执行双向同时传输，不再是顺序两段式。
+- 配置读取改用 `utf-8-sig`，兼容 Windows 编辑器写入的 BOM。
+- 新增可选配置项 `timer.linger_ms`（默认 1500 ms）。
+- `pyproject.toml` 增加 `rudp-endpoint` 控制台入口、readme、分类信息。
+- CI 从自建 runner 改为 `ubuntu-latest`，新增配置校验、场景冒烟、汇总与安装后入口检查。
+
+### 修复
+
+- 末包 ACK 丢失导致「已收到文件却报超时」。
+- 同一轮定时器内多个超时重复减窗，导致 SR 在突发丢包后 `cwnd` 塌陷。
+- `reorder_rate` 配置项此前未实现。
+- 乱序注入扣留的报文可能滞留到基准定时器到期，使每个发送窗口的末包都等到 RTO：现在 socket 一空闲就释放扣留报文，10% 乱序场景从 10.5 s 降到 1.7 s，且观察到的乱序包从 10 个增加到 47 个。
+- 配置文件带 BOM 时 `json.loads` 报错。
+- 停止等待在双工场景下独占 socket，阻塞反向数据接收。
+
+### 兼容性
+
+- 线上报文格式（44 字节头部、flags、序号/ACK 语义、应用记录头）**未改变**，v0.1 端点仍可解析 v0.2 报文。
+- 握手新增 TLV Payload；对端 Payload 为空时按默认参数处理，保持向后兼容。
+- 配置新增可选字段 `timer.linger_ms`，旧配置文件无需修改即可运行。
+
+## v0.1.0
+
+- 报文编解码、CRC32、序号回绕运算。
+- 三次握手与关闭。
+- 停等协议、GBN/SR 纯状态机（未接入 socket）。
+- 流量控制记账、Tahoe/Reno 拥塞控制状态机。
+- 五种故障注入。
+- 文档骨架与 CI。
