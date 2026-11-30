@@ -1,0 +1,822 @@
+"""Socket-integrated reliable file transfer for stop-and-wait, GBN and SR.
+
+The transfer engine in this module is a small event loop that owns both
+directions of an established connection:
+
+* outgoing application records are queued from a file on disk,
+* incoming DATA is acknowledged, reassembled and verified,
+* ACKs are piggybacked on outgoing DATA when possible,
+* timers, zero-window probes and RST handling are all driven from one place.
+
+Keeping both directions in one loop is what makes simultaneous bidirectional
+transfer possible: a DATA packet from the peer is processed while our own
+sender keeps its window full, instead of being discarded by a send-only loop.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import socket
+import time
+from typing import Iterator
+
+from .application.records import (
+    ApplicationRecord,
+    RECORD_HEADER_SIZE,
+    RecordError,
+    RecordKind,
+    decode as decode_record,
+    encode as encode_record,
+    make_file_meta,
+    parse_file_meta,
+)
+from .arq.go_back_n import GoBackNReceiver, GoBackNSender
+from .arq.selective_repeat import SelectiveRepeatReceiver, SelectiveRepeatSender
+from .congestion_control import CongestionAlgorithm, CongestionController
+from .config import Config
+from .connection import Connection
+from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST
+from .metrics import TransferMetrics
+from .packet import Packet, PacketError, decode
+from .rto import RttEstimator
+from .sequence import add, before
+
+SUPPORTED_MODES = ("stop", "gbn", "sr")
+
+
+class TransferError(RuntimeError):
+    """Raised when a file transfer cannot be completed safely."""
+
+
+class FileAssembler:
+    """Incrementally write one file transfer to a temporary file."""
+
+    def __init__(self, output: Path, transfer_id: int, total_size: int, digest: bytes) -> None:
+        if total_size < 0:
+            raise TransferError("negative file size")
+        if len(digest) != 32:
+            raise TransferError("invalid SHA-256 digest length")
+        self.transfer_id = transfer_id
+        self.total_size = total_size
+        self.expected_digest = digest
+        self.output = _resolve_output_path(output)
+        self.output.parent.mkdir(parents=True, exist_ok=True)
+        self.temporary = self.output.with_name(
+            f".{self.output.name}.{transfer_id:08x}.part"
+        )
+        self.stream = self.temporary.open("wb")
+        self.hasher = hashlib.sha256()
+        self.received_bytes = 0
+        self.finished = False
+
+    def write_chunk(self, offset: int, body: bytes) -> None:
+        if offset != self.received_bytes:
+            raise TransferError(
+                f"file chunk offset mismatch: expected {self.received_bytes}, got {offset}"
+            )
+        if self.received_bytes + len(body) > self.total_size:
+            raise TransferError("file chunk exceeds the declared file size")
+        self.stream.write(body)
+        self.hasher.update(body)
+        self.received_bytes += len(body)
+
+    def finish(self, announced_size: int, announced_digest: bytes) -> None:
+        if announced_size != self.total_size:
+            raise TransferError("FILE_END size does not match FILE_META")
+        if announced_digest != self.expected_digest:
+            raise TransferError("FILE_END digest does not match FILE_META")
+        if self.received_bytes != self.total_size:
+            raise TransferError("received file is shorter than the declared size")
+        digest = self.hasher.digest()
+        if digest != self.expected_digest:
+            raise TransferError("received file SHA-256 mismatch")
+        self.stream.close()
+        os.replace(self.temporary, self.output)
+        self.finished = True
+
+    def abort(self) -> None:
+        try:
+            self.stream.close()
+        finally:
+            try:
+                self.temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+
+class OutboundStream:
+    """Turn a file on disk into a stream of application records."""
+
+    def __init__(self, path: Path, chunk_size: int) -> None:
+        self.path = path
+        self.total_size = path.stat().st_size
+        self.digest = _sha256_file(path)
+        self.transfer_id = secrets.randbits(32) or 1
+        self._records = _record_stream(
+            path, self.transfer_id, self.total_size, self.digest, chunk_size
+        )
+        self.finished = False
+
+    def next_record(self) -> bytes | None:
+        if self.finished:
+            return None
+        try:
+            return next(self._records)
+        except StopIteration:
+            self.finished = True
+            return None
+
+
+class InboundStream:
+    """Reassemble one incoming file transfer with SHA-256 verification."""
+
+    def __init__(self, output: Path) -> None:
+        self.output = output
+        self.assembler: FileAssembler | None = None
+        self.transfer_id: int | None = None
+        self.expected_size: int | None = None
+        self.done = False
+
+    def feed(self, payload: bytes) -> None:
+        if self.done:
+            # Retransmissions arriving after FILE_END are duplicates.
+            return
+        try:
+            record = decode_record(payload)
+        except RecordError as error:
+            raise TransferError(f"malformed application record: {error}") from error
+
+        if self.assembler is None:
+            if record.kind is not RecordKind.FILE_META:
+                raise TransferError("first application record must be FILE_META")
+            name, digest = parse_file_meta(record)
+            if not name or Path(name).name != name or name in (".", ".."):
+                raise TransferError("unsafe file name in FILE_META")
+            self.transfer_id = record.transfer_id
+            self.expected_size = record.total_size
+            self.assembler = FileAssembler(
+                self.output, record.transfer_id, record.total_size, digest
+            )
+            return
+
+        if record.transfer_id != self.transfer_id:
+            raise TransferError("received more than one transfer on one connection")
+        if record.kind is RecordKind.FILE_CHUNK:
+            self.assembler.write_chunk(record.offset, record.body)
+        elif record.kind is RecordKind.FILE_END:
+            self.assembler.finish(record.total_size, record.body)
+            self.done = True
+        elif record.kind is RecordKind.FILE_META:
+            raise TransferError("duplicate FILE_META after file data")
+        # CONTROL and STATUS records are accepted and ignored by this version.
+
+    def abort(self) -> None:
+        if self.assembler is not None and not self.assembler.finished:
+            self.assembler.abort()
+
+
+class TransferSession:
+    """Drive one connection until the configured directions are complete."""
+
+    def __init__(
+        self,
+        connection: Connection,
+        config: Config,
+        mode: str = "stop",
+        cc: str | None = None,
+        send_metrics: TransferMetrics | None = None,
+        receive_metrics: TransferMetrics | None = None,
+    ) -> None:
+        if mode not in SUPPORTED_MODES:
+            raise ValueError("mode must be stop, gbn or sr")
+        self.connection = connection
+        self.config = config
+        self.mode = mode
+        self.cc_name = cc or config.congestion.algorithm
+        self.payload_limit = _max_payload(connection, config)
+        self.chunk_size = self.payload_limit - RECORD_HEADER_SIZE
+        self.sender = self._make_sender()
+        self.receiver = self._make_receiver()
+        algorithm = CongestionAlgorithm(self.cc_name)
+        self.controller: CongestionController | None = (
+            None
+            if algorithm is CongestionAlgorithm.NONE
+            else CongestionController(
+                mss=self.payload_limit,
+                algorithm=algorithm,
+                initial_cwnd_packets=config.congestion.initial_cwnd_packets,
+                initial_ssthresh_packets=config.congestion.initial_ssthresh_packets,
+            )
+        )
+        self.rtt = RttEstimator(
+            initial_rto=config.timer.initial_rto_ms / 1000.0,
+            min_rto=config.timer.min_rto_ms / 1000.0,
+            max_rto=config.timer.max_rto_ms / 1000.0,
+        )
+        self.capacity = config.transport.receive_buffer_bytes
+        self.peer_rwnd = (
+            connection.options.receive_buffer_bytes
+            if connection.options is not None
+            else config.transport.receive_buffer_bytes
+        )
+        self.outbound: OutboundStream | None = None
+        self.inbound: InboundStream | None = None
+        self.send_metrics = send_metrics
+        self.receive_metrics = receive_metrics
+        self.ack_pending = False
+        self.peer_fin = False
+        self.last_progress = time.monotonic()
+        self.last_probe = 0.0
+        self.duplicate_acks = 0
+        self.last_ack_signature: tuple[int, int] | None = None
+        self.fast_retransmitted_for: tuple[int, int] | None = None
+
+    # -- configuration ---------------------------------------------------
+
+    def _make_sender(self) -> GoBackNSender | SelectiveRepeatSender:
+        if self.mode == "sr":
+            return SelectiveRepeatSender(
+                self.connection.connection_id,
+                initial_sequence=self.connection.send_next,
+                window_packets=min(self.config.transport.window_packets, 32),
+                max_payload=self.payload_limit,
+            )
+        # Stop-and-wait is Go-Back-N with a window of one: the sender can only
+        # have one DATA in flight and a timeout retransmits only that packet.
+        window = 1 if self.mode == "stop" else self.config.transport.window_packets
+        return GoBackNSender(
+            self.connection.connection_id,
+            initial_sequence=self.connection.send_next,
+            window_packets=window,
+            max_payload=self.payload_limit,
+        )
+
+    def _make_receiver(self) -> GoBackNReceiver | SelectiveRepeatReceiver:
+        if self.mode == "sr":
+            return SelectiveRepeatReceiver(
+                initial_sequence=self.connection.receive_next,
+                window_packets=min(self.config.transport.window_packets, 32),
+            )
+        return GoBackNReceiver(initial_sequence=self.connection.receive_next)
+
+    def send_file(self, path: Path) -> TransferMetrics:
+        """Configure an outgoing file transfer."""
+
+        if self.outbound is not None:
+            raise TransferError("outbound transfer is already configured")
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        self.outbound = OutboundStream(path, self.chunk_size)
+        if self.send_metrics is None:
+            self.send_metrics = TransferMetrics(
+                role="?", mode=self.mode, cc=self.cc_name
+            )
+        self.send_metrics.mode = self.mode
+        self.send_metrics.cc = self.cc_name
+        self.send_metrics.bytes_total = self.outbound.total_size
+        self.send_metrics.started_at = time.monotonic()
+        return self.send_metrics
+
+    def receive_file(self, output: Path) -> TransferMetrics:
+        """Configure an incoming file transfer."""
+
+        if self.inbound is not None:
+            raise TransferError("inbound transfer is already configured")
+        self.inbound = InboundStream(output)
+        if self.receive_metrics is None:
+            self.receive_metrics = TransferMetrics(
+                role="?", mode=self.mode, cc=self.cc_name
+            )
+        self.receive_metrics.mode = self.mode
+        self.receive_metrics.cc = self.cc_name
+        self.receive_metrics.started_at = time.monotonic()
+        return self.receive_metrics
+
+    # -- public loop -----------------------------------------------------
+
+    def run(self, timeout: float | None = None) -> None:
+        started = time.monotonic()
+        self.last_progress = started
+        idle_timeout = self.config.transport.idle_timeout_ms / 1000.0
+        try:
+            while True:
+                now = time.monotonic()
+                if self._flush_new_data(now):
+                    self.ack_pending = False
+                if self.ack_pending:
+                    self._send_ack()
+                    self.ack_pending = False
+                if self._finished():
+                    if self.inbound is not None and not self.peer_fin:
+                        self._linger()
+                    self._finalize()
+                    return
+                if self.peer_fin and not self._receive_done():
+                    raise TransferError("peer closed before sending the whole file")
+                if timeout is not None and now - started > timeout:
+                    raise TransferError("transfer timed out")
+                if now - self.last_progress > idle_timeout:
+                    raise TransferError("transfer idle timeout")
+
+                packet = self._receive(self._next_wait(now))
+                if packet is None:
+                    self._flush_held_datagram()
+                if packet is not None and self._on_packet(packet, time.monotonic()):
+                    self.last_progress = time.monotonic()
+                self._on_timers(time.monotonic())
+        finally:
+            self._flush_held_datagram()
+            self.connection.sock.settimeout(None)
+
+    def _flush_held_datagram(self) -> None:
+        """Release a datagram the fault injector held back for reordering."""
+
+        injector = self.connection.fault_injector
+        if injector is None or self.connection.peer is None:
+            return
+        try:
+            injector.flush(self.connection.sock, self.connection.peer)
+        except OSError:
+            pass
+
+    # -- state queries ---------------------------------------------------
+
+    def _linger(self) -> None:
+        """Re-acknowledge retransmissions after the file has been delivered.
+
+        The final ACK can be lost like any other packet.  Without a short
+        lingering phase the receiver would stop answering right after
+        ``FILE_END`` and the sender would exhaust its retransmissions even
+        though the file was delivered correctly.  The phase ends as soon as
+        the peer's FIN arrives, so normal transfers only pay one round trip.
+        """
+
+        deadline = time.monotonic() + max(0.0, self.config.timer.linger_ms / 1000.0)
+        while not self.peer_fin and time.monotonic() < deadline:
+            packet = self._receive(0.05)
+            if packet is None:
+                continue
+            if packet.flags & FLAG_RST:
+                return
+            if packet.flags & FLAG_FIN:
+                if packet.sequence_number == self.connection.receive_next:
+                    self.connection.receive_next = add(self.connection.receive_next)
+                self.peer_fin = True
+                self.ack_pending = True
+            elif packet.flags & FLAG_DATA:
+                self.ack_pending = True
+            if self.ack_pending:
+                self._send_ack()
+                self.ack_pending = False
+
+    def _receive_done(self) -> bool:
+        return self.inbound is None or self.inbound.done
+
+    def _send_done(self) -> bool:
+        if self.outbound is None:
+            return True
+        return (
+            self.outbound.finished
+            and not self.sender.pending
+            and not self.sender.outstanding
+        )
+
+    def _finished(self) -> bool:
+        return self._send_done() and self._receive_done()
+
+    def _buffered_bytes(self) -> int:
+        if isinstance(self.receiver, SelectiveRepeatReceiver):
+            return self.receiver.buffered_bytes
+        return 0
+
+    def _advertised_window(self) -> int:
+        return max(0, self.capacity - self._buffered_bytes())
+
+    def _next_wait(self, now: float) -> float:
+        deadlines: list[float] = []
+        deadline = self.sender.next_deadline(self.rtt.rto)
+        if deadline is not None:
+            deadlines.append(deadline)
+        if self.peer_rwnd == 0 and (self.sender.pending or self.sender.outstanding):
+            deadlines.append(self.last_probe + 1.0)
+        wait = 0.2 if not deadlines else max(0.0, min(min(deadlines) - now, 0.5))
+        injector = self.connection.fault_injector
+        if injector is not None and getattr(injector, "has_held_datagram", False):
+            # A held datagram is released as soon as the socket goes idle, so
+            # a reordered packet is delayed by milliseconds instead of by a
+            # full RTO. Without this cap, every sending window whose last
+            # packet is held would stall until the base timer expires.
+            return min(wait, 0.02)
+        return wait
+
+    # -- sending ---------------------------------------------------------
+
+    def _record_metrics(self) -> None:
+        metrics = self.send_metrics
+        if metrics is None:
+            return
+        if self.controller is not None:
+            metrics.observe_cwnd(self.controller.cwnd)
+        metrics.observe_rwnd(self.peer_rwnd)
+
+    def _transmit(self, packet: Packet) -> None:
+        self.connection._send(packet)
+        if self.send_metrics is not None:
+            self.send_metrics.data_packets_sent += 1
+            self.send_metrics.bytes_sent += len(packet.payload)
+
+    def _send_ack(self) -> None:
+        sack_bitmap = (
+            self.receiver.sack_bitmap()
+            if isinstance(self.receiver, SelectiveRepeatReceiver)
+            else 0
+        )
+        self.connection._send(
+            Packet(
+                flags=FLAG_ACK,
+                connection_id=self.connection.connection_id,
+                sequence_number=self.connection.send_next,
+                ack_number=self.connection.receive_next,
+                sack_bitmap=sack_bitmap,
+                receive_window=self._advertised_window(),
+            )
+        )
+        if self.receive_metrics is not None:
+            self.receive_metrics.ack_packets_sent += 1
+
+    def _flush_new_data(self, now: float) -> bool:
+        while (
+            not self.sender.pending
+            and self.outbound is not None
+            and not self.outbound.finished
+        ):
+            record = self.outbound.next_record()
+            if record is None:
+                break
+            self.sender.queue(record)
+
+        if not self.sender.pending and not self.sender.outstanding:
+            self._record_metrics()
+            return False
+
+        self._record_metrics()
+        window_bytes = (
+            self.peer_rwnd
+            if self.controller is None
+            else min(self.peer_rwnd, self.controller.cwnd)
+        )
+        budget = max(0, window_bytes - self.sender.in_flight_bytes)
+        packets = self.sender.poll_new_packets(
+            now,
+            ack_number=self.connection.receive_next,
+            receive_window=self._advertised_window(),
+            max_bytes=budget,
+        )
+        for packet in packets:
+            self._transmit(packet)
+        self.connection.send_next = self.sender.send_next
+        return bool(packets)
+
+    # -- receiving -------------------------------------------------------
+
+    def _receive(self, wait: float) -> Packet | None:
+        previous = self.connection.sock.gettimeout()
+        self.connection.sock.settimeout(max(0.0, wait))
+        try:
+            datagram, address = self.connection.sock.recvfrom(2048)
+        except (socket.timeout, BlockingIOError):
+            return None
+        finally:
+            self.connection.sock.settimeout(previous)
+
+        if address != self.connection.peer:
+            return None
+        try:
+            packet = decode(datagram)
+        except PacketError:
+            if self.receive_metrics is not None:
+                self.receive_metrics.checksum_errors += 1
+            return None
+        if packet.connection_id != self.connection.connection_id:
+            if self.receive_metrics is not None:
+                self.receive_metrics.unknown_packets += 1
+            return None
+        return packet
+
+    def _on_packet(self, packet: Packet, now: float) -> bool:
+        if packet.flags & FLAG_RST:
+            reason = packet.payload.decode("utf-8", errors="replace")
+            raise TransferError(f"peer reset the connection: {reason}")
+
+        progressed = False
+        if packet.flags & FLAG_PROBE:
+            self.ack_pending = True
+            progressed = True
+        if packet.flags & FLAG_ACK:
+            progressed |= self._on_ack(packet, now)
+        if packet.flags & FLAG_FIN:
+            if packet.sequence_number == self.connection.receive_next:
+                self.connection.receive_next = add(self.connection.receive_next)
+            self.peer_fin = True
+            self.ack_pending = True
+            progressed = True
+        if packet.flags & FLAG_DATA:
+            if self.inbound is None:
+                raise TransferError("received file data but no output file is configured")
+            progressed |= self._on_data(packet)
+            self.ack_pending = True
+        return progressed
+
+    def _on_ack(self, packet: Packet, now: float) -> bool:
+        self.peer_rwnd = packet.receive_window
+        if self.send_metrics is not None:
+            self.send_metrics.ack_packets_received += 1
+
+        if self.mode == "sr":
+            assert isinstance(self.sender, SelectiveRepeatSender)
+            segments_before = dict(self.sender.outstanding)
+            try:
+                acknowledged_sequences = self.sender.on_ack(
+                    packet.ack_number, packet.sack_bitmap
+                )
+            except ValueError as error:
+                raise TransferError(f"invalid selective ACK: {error}") from error
+            acknowledged_segments = [
+                segments_before[sequence]
+                for sequence in acknowledged_sequences
+                if sequence in segments_before
+            ]
+        else:
+            assert isinstance(self.sender, GoBackNSender)
+            try:
+                acknowledged_segments = self.sender.on_ack(packet.ack_number)
+            except ValueError as error:
+                raise TransferError(f"invalid cumulative ACK: {error}") from error
+
+        acked_bytes = self.sender.last_acked_bytes
+        self.connection.send_next = self.sender.send_next
+        if acked_bytes <= 0:
+            signature = (packet.ack_number, packet.sack_bitmap)
+            if signature == self.last_ack_signature:
+                self.duplicate_acks += 1
+            else:
+                self.duplicate_acks = 1
+                self.last_ack_signature = signature
+            if self.duplicate_acks == 3 and self.fast_retransmitted_for != signature:
+                self.fast_retransmitted_for = signature
+                if self.controller is not None:
+                    self.controller.on_fast_retransmit()
+                fast_packets = self.sender.fast_retransmit(now)
+                for fast_packet in fast_packets:
+                    self.connection._send(fast_packet)
+                if self.send_metrics is not None:
+                    self.send_metrics.fast_retransmits += len(fast_packets)
+                return bool(fast_packets)
+            return False
+
+        for segment in acknowledged_segments:
+            if segment.retransmission_count == 0:
+                sample = max(0.0, now - segment.first_sent_at)
+                self.rtt.sample(sample)
+                if self.send_metrics is not None:
+                    self.send_metrics.observe_rtt(sample)
+        if self.controller is not None:
+            self.controller.on_new_ack(acked_bytes)
+        self.duplicate_acks = 0
+        self.last_ack_signature = None
+        self.fast_retransmitted_for = None
+        self.connection.send_next = self.sender.send_next
+        return True
+
+    def _on_data(self, packet: Packet) -> bool:
+        assert self.inbound is not None
+        expected_before = self.connection.receive_next
+        delivered: list[bytes] = []
+        if self.mode == "sr":
+            assert isinstance(self.receiver, SelectiveRepeatReceiver)
+            delivered = self.receiver.receive(packet)
+        else:
+            assert isinstance(self.receiver, GoBackNReceiver)
+            payload = self.receiver.receive(packet)
+            if payload is not None:
+                delivered = [payload]
+        self.connection.receive_next = self.receiver.receive_next
+
+        metrics = self.receive_metrics
+        if metrics is not None:
+            metrics.data_packets_received += 1
+            metrics.bytes_received += len(packet.payload)
+            if not delivered:
+                if packet.sequence_number != expected_before and before(
+                    packet.sequence_number, expected_before
+                ):
+                    metrics.duplicate_data += 1
+                elif packet.sequence_number == expected_before:
+                    pass
+                else:
+                    metrics.out_of_order += 1
+            metrics.observe_rwnd(self._advertised_window())
+
+        for payload in delivered:
+            self.inbound.feed(payload)
+        return bool(delivered)
+
+    # -- timers ----------------------------------------------------------
+
+    def _on_timers(self, now: float) -> None:
+        if (
+            self.peer_rwnd == 0
+            and (self.sender.pending or self.sender.outstanding)
+            and now - self.last_probe >= 1.0
+        ):
+            self.connection._send(
+                Packet(
+                    flags=FLAG_PROBE | FLAG_ACK,
+                    connection_id=self.connection.connection_id,
+                    sequence_number=self.connection.send_next,
+                    ack_number=self.connection.receive_next,
+                    receive_window=self._advertised_window(),
+                )
+            )
+            self.last_probe = now
+
+        deadline = self.sender.next_deadline(self.rtt.rto)
+        if deadline is None or now < deadline:
+            return
+        expired = self.sender.timeout_packets(now, self.rtt.rto)
+        if not expired:
+            return
+        if self.send_metrics is not None:
+            self.send_metrics.timeouts += 1
+        if self.controller is not None:
+            self.controller.on_timeout()
+        self.rtt.backoff()
+        for packet in expired:
+            self.connection._send(packet)
+        self.last_progress = now
+        if any(
+            segment.retransmission_count > self.config.transport.max_retransmissions
+            for segment in self.sender.outstanding.values()
+        ):
+            raise TransferError("maximum retransmissions exceeded for one segment")
+
+    # -- completion ------------------------------------------------------
+
+    def _finalize(self) -> None:
+        if self.send_metrics is not None and self.outbound is not None:
+            self.send_metrics.retransmissions = self.sender.retransmissions
+            self.send_metrics.bytes_delivered = self.outbound.total_size
+            self.send_metrics.finish()
+        if self.receive_metrics is not None and self.inbound is not None:
+            self.receive_metrics.bytes_delivered = self.inbound.expected_size or 0
+            self.receive_metrics.finish()
+
+    def abort(self) -> None:
+        if self.inbound is not None:
+            self.inbound.abort()
+
+
+def _resolve_output_path(output: Path) -> Path:
+    if output.exists() and output.is_dir():
+        raise TransferError("output must be a file path, not a directory")
+    return output
+
+
+def _sha256_file(path: Path) -> bytes:
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(block)
+    return hasher.digest()
+
+
+def _record_stream(
+    path: Path,
+    transfer_id: int,
+    total_size: int,
+    digest: bytes,
+    chunk_size: int,
+) -> Iterator[bytes]:
+    yield encode_record(make_file_meta(transfer_id, path.name, total_size, digest))
+    with path.open("rb") as stream:
+        offset = 0
+        while True:
+            body = stream.read(chunk_size)
+            if not body:
+                break
+            yield encode_record(
+                ApplicationRecord(
+                    RecordKind.FILE_CHUNK,
+                    transfer_id,
+                    offset,
+                    total_size,
+                    body,
+                )
+            )
+            offset += len(body)
+    yield encode_record(
+        ApplicationRecord(
+            RecordKind.FILE_END,
+            transfer_id,
+            total_size,
+            total_size,
+            digest,
+        )
+    )
+
+
+def _max_payload(connection: Connection, config: Config) -> int:
+    configured = config.transport.max_payload
+    negotiated = connection.options.max_payload if connection.options else configured
+    value = min(configured, negotiated)
+    if value <= RECORD_HEADER_SIZE:
+        raise TransferError("max_payload must be larger than the application record header")
+    return value
+
+
+def transfer(
+    connection: Connection,
+    config: Config | None = None,
+    mode: str = "stop",
+    cc: str | None = None,
+    *,
+    send_path: Path | None = None,
+    receive_path: Path | None = None,
+    send_metrics: TransferMetrics | None = None,
+    receive_metrics: TransferMetrics | None = None,
+    timeout: float | None = None,
+) -> tuple[TransferMetrics | None, TransferMetrics | None]:
+    """Run an optional send and an optional receive direction concurrently.
+
+    Both directions share one connection and one socket, which is how the
+    project demonstrates simultaneous bidirectional transfer.
+    """
+
+    config = config or Config()
+    session = TransferSession(
+        connection,
+        config,
+        mode,
+        cc,
+        send_metrics=send_metrics,
+        receive_metrics=receive_metrics,
+    )
+    if send_path is not None:
+        session.send_file(send_path)
+    if receive_path is not None:
+        session.receive_file(receive_path)
+    if send_path is None and receive_path is None:
+        raise TransferError("transfer needs a send path, a receive path, or both")
+    try:
+        session.run(timeout=timeout)
+    except Exception:
+        session.abort()
+        raise
+    return session.send_metrics, session.receive_metrics
+
+
+def send_file(
+    connection: Connection,
+    path: Path,
+    config: Config | None = None,
+    mode: str = "stop",
+    cc: str | None = None,
+    metrics: TransferMetrics | None = None,
+) -> TransferMetrics:
+    """Reliably send *path* and return the transfer metrics."""
+
+    send_metrics, _ = transfer(
+        connection,
+        config,
+        mode,
+        cc,
+        send_path=path,
+        send_metrics=metrics or TransferMetrics(role="?", mode=mode),
+    )
+    assert send_metrics is not None
+    return send_metrics
+
+
+def receive_file(
+    connection: Connection,
+    output: Path,
+    config: Config | None = None,
+    mode: str = "stop",
+    cc: str | None = None,
+    metrics: TransferMetrics | None = None,
+) -> TransferMetrics:
+    """Receive one file, verify its SHA-256 and return the transfer metrics."""
+
+    _, receive_metrics = transfer(
+        connection,
+        config,
+        mode,
+        cc,
+        receive_path=output,
+        receive_metrics=metrics or TransferMetrics(role="?", mode=mode),
+    )
+    assert receive_metrics is not None
+    return receive_metrics
