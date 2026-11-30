@@ -280,6 +280,12 @@ class InboundStream:
         self.expected_size = total_size
         self.assembler = FileAssembler(self.output, transfer_id, total_size, digest)
 
+    @property
+    def started(self) -> bool:
+        """True once the metadata has been parsed and a transfer id exists."""
+
+        return self.transfer_id is not None
+
     def _handle_control(self, record: ApplicationRecord) -> None:
         try:
             command = parse_control(record)
@@ -411,6 +417,10 @@ class TransferSession:
         # grows without bound and the trailing records keep the transfer open
         # after the file is already delivered.
         self._requested_pause: bool | None = None
+        # Set once when the transfer starts, and only read afterwards. Control
+        # requests may run on another thread, so they must not read
+        # ``inbound.transfer_id`` (owned by the run loop) directly.
+        self._control_transfer: int | None = None
         # Set when the receiver asks us to stop (CONTROL PAUSE) and
         # cleared by RESUME. Retransmissions keep running: a pause must
         # not turn into a stall that the peer has to time out on.
@@ -460,6 +470,8 @@ class TransferSession:
         if not path.is_file():
             raise FileNotFoundError(path)
         self.outbound = OutboundStream(path, self.chunk_size)
+        with self._control_lock:
+            self._control_transfer = self.outbound.transfer_id
         if self.send_metrics is None:
             self.send_metrics = TransferMetrics(
                 role="?", mode=self.mode, cc=self.cc_name
@@ -525,11 +537,17 @@ class TransferSession:
             pass
 
     def _control_transfer_id(self) -> int:
-        if self.inbound is not None and self.inbound.transfer_id is not None:
-            return self.inbound.transfer_id
-        if self.outbound is not None:
-            return self.outbound.transfer_id
-        raise TransferError("cannot control a transfer that has not started")
+        """Return the transfer id recorded when the transfer started.
+
+        Read under the lock because request_pause/resume/cancel may run on a
+        different thread than the run loop that sets it.
+        """
+
+        with self._control_lock:
+            transfer_id = self._control_transfer
+        if transfer_id is None:
+            raise TransferError("cannot control a transfer that has not started")
+        return transfer_id
 
     def _drain_control_outbox(self) -> None:
         """Move queued CANCEL records into the ARQ queue (run-loop thread).
@@ -576,7 +594,7 @@ class TransferSession:
         if self.outbound is None:
             raise TransferError("no outbound transfer to cancel")
         payload = encode_record(
-            make_control(self.outbound.transfer_id, ControlCommand.CANCEL)
+            make_control(self._control_transfer_id(), ControlCommand.CANCEL)
         )
         with self._control_lock:
             self._control_outbox.append(payload)
@@ -1053,6 +1071,13 @@ class TransferSession:
                 return True
             progressed |= self._on_data(packet)
             self.peer_paused = self.inbound.paused
+            # Snapshot the transfer id once, so control requests on another
+            # thread never have to read the stream object. Guarded by the
+            # cheap check to keep the per-packet path lock-free.
+            if self._control_transfer is None and self.inbound.started:
+                with self._control_lock:
+                    if self._control_transfer is None:
+                        self._control_transfer = self.inbound.transfer_id
             self._schedule_ack(now)
         return progressed
 
