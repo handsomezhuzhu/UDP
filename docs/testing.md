@@ -245,6 +245,26 @@ report 至少包含下列图表或表格：
 
 对比实验必须固定文件、Payload 大小、随机种子和网络条件，只改变待比较的协议参数。
 
+`configs/matrix.json` 已按这个原则组织，`scripts/run_matrix.py` + `scripts/summarize_results.py --aggregate` 一次跑完并把结果整理成
+`runs/successes/goodput_mean/median/stdev` 表格。当前基线数据（本机回环，3 次重复）可用于报告对照：
+
+| 场景 | ARQ / 拥塞控制 | goodput 中位数 | 重传 | 超时 |
+| --- | --- | ---: | ---: | ---: |
+| T0-ideal | GBN / Reno | 23.0 MB/s | 0 | 0 |
+| T0-ideal | SR / Reno | 22.5 MB/s | 0 | 0 |
+| T0-ideal | 停等 / none | 9.0 MB/s（64 KiB） | 0 | 0 |
+| T1 (1% 丢包) | GBN / Reno | 23.2 MB/s | 20 | 0 |
+| T1 (1% 丢包) | SR / Reno | 22.5 MB/s | 2 | 0 |
+| T2 (5% 丢包) | GBN / Reno | 207 KB/s | 39 | 5 |
+| T2 (5% 丢包) | SR / Reno | 599 KB/s | 12 | 2 |
+
+结论要点：
+
+- 1% 丢包下两者都很快，但重传量差 10 倍（20 vs 2），GBN 用「多发」换来了和 SR 相同的吞吐量。
+- 5% 丢包下差距拉开到 2.9 倍，因为 GBN 每次丢失都要重发整个窗口，而窗口往往还没被后续 ACK 覆盖。
+- 本机回环的绝对数值远高于真实网络，报告应主要比较**同环境内的相对差异**，不要把这些数字当作链路吞吐量。
+- Tahoe 与 Reno 在 T2 场景下差异落在标准差以内（599.6 KB/s vs 592.3 KB/s），不应声称 Reno 更快；两者的区别只在快速重传后的窗口处理，而该场景的超时数为 1，快速重传机会有限。
+
 ## 7. 验收门槛
 
 ### 必须通过
