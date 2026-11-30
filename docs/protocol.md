@@ -266,8 +266,8 @@ sendable = effective_window - bytes_in_flight
 | 1 | `FILE_META` | 文件名长度、文件名、文件大小和 SHA-256 |
 | 2 | `FILE_CHUNK` | 文件数据片段 |
 | 3 | `FILE_END` | 发送端最终 SHA-256 |
-| 4 | `CONTROL` | UTF-8 控制命令，例如 `PAUSE`、`RESUME`、`CANCEL` |
-| 5 | `STATUS` | 进度、错误码或状态信息 |
+| 4 | `CONTROL` | 单字节命令：`1 = PAUSE`、`2 = RESUME`、`3 = CANCEL` |
+| 5 | `STATUS` | 状态信息；本版本接受但忽略 |
 
 文件名只保留文件名部分，不接受路径分隔符和 `..`。接收端根据 `transfer_id` 和 `offset` 写入临时文件，收到 `FILE_END` 后计算 SHA-256，校验通过再改名为最终文件。
 
@@ -281,6 +281,17 @@ sendable = effective_window - bytes_in_flight
 - `CONTROL` 和 `STATUS` 记录在本版本中被接受但不处理，为后续扩展保留。
 
 V1 要求一个应用记录可以放入一个 DATA Payload。需要传输更大的控制消息时，后续版本再增加应用层分片，不能在 V1 中默默截断。
+
+### 9.3 CONTROL 记录的语义
+
+`CONTROL` 的 Body 恰好是一个字节，取值来自 `ControlCommand`。控制记录作为普通可靠数据发送，因此不可能越过它前面的文件片段提前到达。
+
+收到 `CANCEL` 时接收端必须**立即**以明确错误终止并删除临时文件，而不是忽略：
+
+- 早期实现把 `CONTROL` 当作「接受但忽略」，对端以为取消生效，实际传输仍在继续，最终保存出一个用户已经放弃的文件；
+- 若改成等待空闲超时才发现，则要白白耗掉几十秒，且错误信息指向网络故障而非取消。
+
+`PAUSE` 和 `RESUME` 只被记录，不改变发送节奏：本项目尚未实现发送端暂停语义，文档明确这一点，避免对端误以为已经暂停。`STATUS` 记录本版本接受但忽略。
 
 ## 10. 错误处理
 

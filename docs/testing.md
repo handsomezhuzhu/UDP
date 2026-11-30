@@ -45,6 +45,8 @@
 | U-FLOW-02 | 流量控制 | 窗口恢复后发送方继续发送 |
 | U-ACK-04 | 延迟 ACK | 延迟为 0 时立即确认；延迟为正时首包挂起、次包立即确认；乱序包立即确认；`ack_deadline` 参与 `next_wait()`（`test_delayed_ack.py`） |
 | U-ACK-05 | 重复 ACK | 仅 SACK 进展的 ACK 仍计为重复；累计推进才清零；同一 `ack_number` 只触发一次快速重传（`test_duplicate_ack.py`） |
+| U-APP-02 | 应用记录 | CONTROL 命令编解码往返；空 Body、未知命令、错误类型均被拒绝（`test_control_records.py`） |
+| U-APP-03 | 应用记录 | 收到 CANCEL 立即失败并删除临时文件；STATUS 接受但忽略（`test_control_records.py`） |
 | U-FAULT-01 | 故障注入 | 全丢包率不发包、重复与乱序顺序正确（`test_fault_injector.py`） |
 | U-METRIC-01 | 指标 | 摘要含吞吐量与 RTT 统计，可落盘（`test_metrics.py`） |
 | U-CONF-01 | 配置 | 合法配置加载、非法参数与 BOM 处理（`test_config.py`） |
