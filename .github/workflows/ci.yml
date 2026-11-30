@@ -62,7 +62,7 @@ jobs:
         run: PYTHONPATH=src python -W error -m unittest discover -s tests/unit -v
 
   integration-tests:
-    name: Real UDP socket integration tests
+    name: Real UDP socket integration test
     runs-on: ubuntu-latest
     needs: [docs-and-source-audit, unit-tests]
     steps:
