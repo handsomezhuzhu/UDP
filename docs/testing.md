@@ -22,6 +22,7 @@
 | U-WIRE-01 | 编解码 | 合法头部和 Payload 编码后能完全解码 |
 | U-WIRE-02 | 编解码 | 改动任意字节后 CRC32 校验失败 |
 | U-WIRE-03 | 编解码 | 过短、长度不一致、未知版本均返回错误 |
+| U-WIRE-04 | 编解码 | 默认上限是协议上限（可编码 9000 字节），超过 UDP 数据报容量才拒绝（`test_packet.py`） |
 | U-SEQ-01 | 序号 | 普通序号先后比较正确 |
 | U-SEQ-02 | 序号 | `0xffffffff` 回绕到 `0` 后窗口判断正确 |
 | U-ACK-01 | ACK | 累计 ACK 推进多个发送缓存条目 |
@@ -47,6 +48,7 @@
 | U-FAULT-01 | 故障注入 | 全丢包率不发包、重复与乱序顺序正确（`test_fault_injector.py`） |
 | U-METRIC-01 | 指标 | 摘要含吞吐量与 RTT 统计，可落盘（`test_metrics.py`） |
 | U-CONF-01 | 配置 | 合法配置加载、非法参数与 BOM 处理（`test_config.py`） |
+| U-CONF-02 | 配置 | `max_payload` 超过 1200 时发出分片警告，等于 1200 时不警告（`test_config.py`） |
 | U-OPT-04 | 握手选项 | 接收缓存小于一个报文时收缩协商出的 `max_payload`（`test_options.py`） |
 | U-APP-01 | 应用记录 | `FILE_META` 放不进单个 Payload 时本地报错并说明所需字节数（`test_file_transfer.py`） |
 
