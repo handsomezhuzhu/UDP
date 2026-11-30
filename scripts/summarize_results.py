@@ -53,6 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=Path("results/raw"))
     parser.add_argument("--output", type=Path, default=Path("results/tables/summary.csv"))
+    parser.add_argument(
+        "--aggregate",
+        type=Path,
+        default=Path("results/tables/aggregate.csv"),
+        help="per-scenario statistics for the report tables",
+    )
     args = parser.parse_args(argv)
 
     raw_dir = args.input if args.input.is_absolute() else REPO_ROOT / args.input
@@ -112,7 +118,92 @@ def main(argv: list[str] | None = None) -> int:
             f"median={statistics.median(goodputs):.1f} "
             f"max={max(goodputs):.1f}"
         )
+    if args.aggregate is not None:
+        target = args.aggregate if args.aggregate.is_absolute() else REPO_ROOT / args.aggregate
+        write_aggregate(rows, target)
+        print(f"aggregate={target}")
     return 0 if successes else 1
+
+
+def _numbers(rows: list[dict[str, object]], column: str) -> list[float]:
+    values: list[float] = []
+    for row in rows:
+        raw = row.get(column)
+        if raw in ("", None):
+            continue
+        try:
+            values.append(float(raw))
+        except (TypeError, ValueError):
+            continue
+    return values
+
+
+def write_aggregate(rows: list[dict[str, object]], target: Path) -> None:
+    """Write per-scenario statistics for the report tables.
+
+    The course requires each condition to run at least three times, so the
+    report has to quote a spread, not a single run. Rows are grouped by
+    scenario and role; ``stdev`` is left empty for a single run because a
+    standard deviation of one sample is not defined.
+    """
+
+    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
+    for row in rows:
+        key = (str(row.get("scenario", "")), str(row.get("role", "")))
+        groups.setdefault(key, []).append(row)
+
+    columns = [
+        "scenario",
+        "role",
+        "mode",
+        "cc",
+        "runs",
+        "successes",
+        "size_bytes",
+        "goodput_mean",
+        "goodput_median",
+        "goodput_stdev",
+        "retransmissions_mean",
+        "timeouts_mean",
+        "rtt_avg_mean",
+        "cwnd_max_mean",
+        "rwnd_min_mean",
+        "wall_clock_mean",
+    ]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns)
+        writer.writeheader()
+        for (scenario, role), group in sorted(groups.items()):
+            goodputs = _numbers(group, "goodput_bytes_per_s")
+            wall = _numbers(group, "wall_clock_s")
+            writer.writerow(
+                {
+                    "scenario": scenario,
+                    "role": role,
+                    "mode": group[0].get("mode", ""),
+                    "cc": group[0].get("cc", ""),
+                    "runs": len(group),
+                    "successes": sum(1 for row in group if row.get("success") is True),
+                    "size_bytes": group[0].get("size_bytes", ""),
+                    "goodput_mean": round(statistics.fmean(goodputs), 1) if goodputs else "",
+                    "goodput_median": round(statistics.median(goodputs), 1) if goodputs else "",
+                    "goodput_stdev": (
+                        round(statistics.stdev(goodputs), 1) if len(goodputs) > 1 else ""
+                    ),
+                    "retransmissions_mean": _mean(group, "retransmissions"),
+                    "timeouts_mean": _mean(group, "timeouts"),
+                    "rtt_avg_mean": _mean(group, "rtt_avg_ms"),
+                    "cwnd_max_mean": _mean(group, "cwnd_max"),
+                    "rwnd_min_mean": _mean(group, "rwnd_min"),
+                    "wall_clock_mean": round(statistics.fmean(wall), 3) if wall else "",
+                }
+            )
+
+
+def _mean(rows: list[dict[str, object]], column: str) -> str:
+    values = _numbers(rows, column)
+    return f"{statistics.fmean(values):.1f}" if values else ""
 
 
 if __name__ == "__main__":

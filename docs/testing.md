@@ -65,11 +65,11 @@
 | I-DATA-08 | 顺序双向传输 | 两个方向先后完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
 | I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
-| I-CLOSE-02 | 同时关闭 | 双端进入 TIME-WAIT 后退出 | 待补充 |
+| I-CLOSE-02 | 同时关闭 | 双端在有限时间内退出并关闭 socket | `test_flow_control.py` |
 | I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | `test_flow_control.py` |
 | I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 或窗口更新恢复 | `test_flow_control.py` |
 
-上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）仍未写成独立用例，属于后续补充项，报告中不应把它列为「已有测试证据」。
+上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）也有用例：两侧同时 `close()` 时都收不到自己 FIN 的 ACK，会退化为重试耗尽，测试断言的是「有限时间内结束且两端 socket 都已关闭」，而不是优雅的四次挥手。这一点必须在报告里如实说明，不能声称实现了完整的 TIME-WAIT 流程。
 
 ### 2.3 测试命令
 
@@ -207,7 +207,7 @@ rwnd_min,rwnd_max,cwnd_min,cwnd_max,rtt_avg_ms,rtt_min_ms,rtt_max_ms,
 rtt_samples,window_samples
 ```
 
-`scripts/run_scenario.py` 在此之上再记录 `run_id`、场景名、随机种子、输入/输出 SHA-256、A/B 两端返回码与 stderr，写入 `results/raw/<run_id>/summary.json`。`scripts/summarize_results.py` 把全部摘要归并成 31 列的 CSV。
+`scripts/run_scenario.py` 在此之上再记录 `run_id`、场景名、随机种子、输入/输出 SHA-256、A/B 两端返回码与 stderr，写入 `results/raw/<run_id>/summary.json`。`scripts/summarize_results.py` 把全部摘要归并成 31 列的 CSV，并用 `--aggregate`（默认 `results/tables/aggregate.csv`）按场景与角色输出三次重复的统计量：`runs`、`successes`、`goodput_mean/median/stdev`、`retransmissions_mean`、`timeouts_mean`、`rtt_avg_mean`、`cwnd_max_mean`、`rwnd_min_mean`、`wall_clock_mean`。只有一次运行时 `goodput_stdev` 留空——把单样本的标准差写成 0 会让人以为测量完全稳定。
 
 ### 5.4 窗口时间序列
 
@@ -278,7 +278,7 @@ report 至少包含下列图表或表格：
 ```text
 results/
 ├─ raw/          每次运行一个子目录：input.bin、a.json、b.json、a-window.csv、b-window.csv、summary.json
-├─ tables/       summarize_results.py 生成的 summary.csv
+├─ tables/       summarize_results.py 生成的 summary.csv 与 aggregate.csv
 ├─ figures/      plot_windows.py 生成的 SVG 窗口曲线
 └─ README.md     实验环境、命令和结果说明
 ```

@@ -2,7 +2,20 @@
 
 本文件记录项目的版本演进。协议语义相关变更必须同时修改 `docs/` 与测试。
 
-## v0.4.0（当前版本）
+## v0.4.1（当前版本）
+
+### 新增
+
+- **按场景统计**：`summarize_results.py --aggregate` 输出 `runs/successes/goodput_mean/median/stdev` 等，直接对应报告的三次重复表格。
+- **同时关闭用例**：补上 `I-CLOSE-02`，`docs/testing.md` 验收表的每一行现在都有自动化证据。
+
+### 修复
+
+- `--cc none` 时不再把接收缓存容量当作 `cwnd` 上报（`cwnd_min/max` 留空，曲线写 0）。
+- 双向运行产生的 `*-window-receive.csv` 之前不会生成图，绘图脚本已匹配该文件名。
+
+## v0.4.0
+
 
 ### 新增
 
@@ -24,7 +37,7 @@
 - **窗口更新 ACK**：窗口从 0 恢复或增长超过两个 MSS 时主动发送 ACK，发送方不必等 1 s 的零窗口探测。
 - **FIN 到达时强制排空 backlog**：对端已发 FIN 时不再等待模拟的消费延迟，避免误报「peer closed before sending the whole file」。
 - **窗口时间序列与曲线**：`--trace` 输出 `elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes` CSV，`scripts/plot_windows.py` 渲染为无第三方依赖的 SVG，补上了报告要求的 `cwnd`—时间曲线。
-- **测试**：新增 `tests/integration/test_flow_control.py`（慢消费者窗口收缩、零窗口 PROBE、FIN 丢失重传、非法延迟拒绝）与 CLI 参数校验用例，测试总数 72 → 83。
+- **测试**：新增 `tests/integration/test_flow_control.py`（慢消费者窗口收缩、零窗口 PROBE、FIN 丢失重传、非法延迟拒绝）与 CLI 参数校验用例，测试总数 72 → 86。
 
 ### 变更
 

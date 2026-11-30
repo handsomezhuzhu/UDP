@@ -7,7 +7,7 @@ import time
 import unittest
 
 from rudp.config import Config, CongestionConfig, FaultInjectionConfig, TimerConfig, TransportConfig
-from rudp.connection import Connection, HandshakeError
+from rudp.connection import Connection, ConnectionState, HandshakeError
 from rudp.fault_injector import FaultInjector
 from rudp.constants import FLAG_ACK, FLAG_FIN, FLAG_PROBE, SEQUENCE_MODULUS
 from rudp.file_transfer import TransferSession, receive_file, send_file, transfer
@@ -240,6 +240,58 @@ class ConnectionCloseTests(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(dropper.dropped, 1)
             self.assertEqual(len(received_fin), 1)
+        finally:
+            sender_socket.close()
+            receiver_socket.close()
+            if thread.is_alive():
+                receiver_socket.close()
+                thread.join(timeout=1)
+
+
+    def test_simultaneous_close_terminates_on_both_sides(self) -> None:
+        """Both endpoints closing at once must still finish cleanly.
+
+        Each side sends FIN and waits for an ACK of its own FIN. In a
+        simultaneous close the peer's FIN arrives instead, so neither side
+        sees the expected ACK and both fall back to exhausting their retries.
+        The important property is that this terminates in bounded time
+        rather than deadlocking, and that both sockets end up closed.
+        """
+
+        receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver_socket.bind(("127.0.0.1", 0))
+        sender_socket.bind(("127.0.0.1", 0))
+        receiver = Connection(receiver_socket)
+        sender = Connection(sender_socket)
+        options = sr_options(flow_config(4096, 0))
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2)
+
+        def accept() -> None:
+            try:
+                receiver.accept(options=options, retries=60, timeout=0.08)
+                barrier.wait(timeout=5)
+                receiver.close(timeout=0.1, retries=3)
+            except BaseException as error:  # noqa: BLE001
+                errors.append(error)
+
+        thread = threading.Thread(target=accept)
+        thread.start()
+        try:
+            sender.connect(
+                receiver_socket.getsockname(), options=options, retries=60, timeout=0.08
+            )
+            barrier.wait(timeout=5)
+            started = time.monotonic()
+            sender.close(timeout=0.1, retries=3)
+            elapsed = time.monotonic() - started
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive(), "peer close did not finish")
+            self.assertEqual(errors, [])
+            self.assertEqual(sender.state, ConnectionState.CLOSED)
+            self.assertEqual(receiver.state, ConnectionState.CLOSED)
+            self.assertLess(elapsed, 5.0)
         finally:
             sender_socket.close()
             receiver_socket.close()
