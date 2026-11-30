@@ -10,3 +10,4 @@ results/
 received-*.bin
 *.part
 .tmp*/
+submission/
