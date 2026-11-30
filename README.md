@@ -109,6 +109,9 @@ python scripts/summarize_results.py --input results/raw --aggregate results/tabl
 
 # 把每份窗口序列渲染成 SVG 曲线（无第三方依赖）
 python scripts/plot_windows.py --input results/raw --output results/figures
+
+# 叠加对比图（把 T3-cc-tahoe 与 T3-cc-reno 的 cwnd 曲线合并到一张图）
+python scripts/plot_windows.py --input results/raw --output results/figures --compare --compare-prefix 2
 ```
 
 每次运行都会保存输入文件哈希、随机种子、配置路径、A/B 两端 JSON 摘要、窗口序列 CSV 和原始 stderr，满足「每项结果有原始数据和可复现命令」的验收要求。`--trace FILE` 可以单独指定某个端点的窗口序列输出位置。
