@@ -190,6 +190,7 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 | 中度丢包下的 ARQ 差异 | `T2-arq-gbn` / `T2-arq-sr` | `configs/loss-5pct.json` | GBN / SR，均 Reno | 256 KiB |
 | 拥塞控制差异 | `T3-cc-tahoe` / `T3-cc-reno` | `configs/high-delay-loss.json` | 均 SR / Tahoe·Reno | 128 KiB |
 | 高时延（1% 丢包） | `T3-delay-1pct` | `configs/high-delay.json` | SR / Reno | 128 KiB |
+| 抖动 | `T3-jitter` | `configs/jitter.json` | SR / Reno | 128 KiB |
 | 乱序 | `T4-reorder` | `configs/reorder-10pct.json` | SR / Reno | 256 KiB |
 | 延迟 ACK | `T5-delayed-ack` | `configs/delayed-ack.json` | SR / Reno | 256 KiB |
 | 慢接收方 | `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB |
