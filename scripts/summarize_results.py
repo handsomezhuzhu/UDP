@@ -26,6 +26,7 @@ COLUMNS = [
     "reverse_ok",
     "wall_clock_s",
     "role",
+    "direction",
     "duration_ms",
     "goodput_bytes_per_s",
     "bytes_sent",
@@ -66,6 +67,11 @@ def main(argv: list[str] | None = None) -> int:
     if not raw_dir.is_dir():
         parser.error(f"input directory does not exist: {raw_dir}")
 
+    # A non-duplex run records the same transfer from both sides, so summing
+    # every row would count each run twice and, worse, mix sender and receiver
+    # clocks. One row per (run_id, role) already exists; throughput figures are
+    # taken from the sender only, which is the side that defines the transfer's
+    # completion time.
     rows: list[dict[str, object]] = []
     for summary_path in sorted(raw_dir.rglob("summary.json")):
         try:
@@ -96,6 +102,11 @@ def main(argv: list[str] | None = None) -> int:
                 for column in COLUMNS:
                     if column in transfer and row.get(column) == "":
                         row[column] = transfer[column]
+                # A receiver has no send-side measurement; label it so the
+                # direction is unambiguous in the CSV.
+                sent = transfer.get("data_packets_sent") or 0
+                received = transfer.get("data_packets_received") or 0
+                row["direction"] = "send" if sent or not received else "receive"
                 rows.append(row)
 
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -143,18 +154,27 @@ def write_aggregate(rows: list[dict[str, object]], target: Path) -> None:
 
     The course requires each condition to run at least three times, so the
     report has to quote a spread, not a single run. Rows are grouped by
-    scenario and role; ``stdev`` is left empty for a single run because a
-    standard deviation of one sample is not defined.
+    scenario, role and direction; ``stdev`` is left empty for a single run
+    because a standard deviation of one sample is not defined.
+
+    Only send-direction rows carry a throughput figure: the receive-side
+    numbers describe the same transfer from the other end of the socket, and
+    averaging the two together counts every run twice.
     """
 
-    groups: dict[tuple[str, str], list[dict[str, object]]] = {}
+    groups: dict[tuple[str, str, str], list[dict[str, object]]] = {}
     for row in rows:
-        key = (str(row.get("scenario", "")), str(row.get("role", "")))
+        key = (
+            str(row.get("scenario", "")),
+            str(row.get("role", "")),
+            str(row.get("direction", "")),
+        )
         groups.setdefault(key, []).append(row)
 
     columns = [
         "scenario",
         "role",
+        "direction",
         "mode",
         "cc",
         "runs",
@@ -174,13 +194,14 @@ def write_aggregate(rows: list[dict[str, object]], target: Path) -> None:
     with target.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns)
         writer.writeheader()
-        for (scenario, role), group in sorted(groups.items()):
+        for (scenario, role, direction), group in sorted(groups.items()):
             goodputs = _numbers(group, "goodput_bytes_per_s")
             wall = _numbers(group, "wall_clock_s")
             writer.writerow(
                 {
                     "scenario": scenario,
                     "role": role,
+                    "direction": direction,
                     "mode": group[0].get("mode", ""),
                     "cc": group[0].get("cc", ""),
                     "runs": len(group),
