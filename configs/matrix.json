@@ -50,21 +50,21 @@
       "size": 262144
     },
     {
-      "name": "T2-cc-tahoe",
-      "config": "configs/loss-5pct.json",
+      "name": "T3-cc-tahoe",
+      "config": "configs/high-delay-loss.json",
       "mode": "sr",
       "cc": "tahoe",
       "size": 131072
     },
     {
-      "name": "T2-cc-reno",
-      "config": "configs/loss-5pct.json",
+      "name": "T3-cc-reno",
+      "config": "configs/high-delay-loss.json",
       "mode": "sr",
       "cc": "reno",
       "size": 131072
     },
     {
-      "name": "T3-high-delay",
+      "name": "T3-delay-1pct",
       "config": "configs/high-delay.json",
       "mode": "sr",
       "cc": "reno",
