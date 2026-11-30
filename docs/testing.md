@@ -186,8 +186,8 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 | ARQ 基线（无丢包） | `T0-ideal-sr` / `T0-ideal-gbn` / `T0-ideal-stop` | `configs/no_loss.json` | SR·GBN·停等 / Reno·Reno·none | 256 KiB / 256 KiB / 64 KiB |
 | 轻度丢包下的 ARQ 差异 | `T1-arq-gbn` / `T1-arq-sr` | `configs/loss-1pct.json` | GBN / SR，均 Reno | 256 KiB |
 | 中度丢包下的 ARQ 差异 | `T2-arq-gbn` / `T2-arq-sr` | `configs/loss-5pct.json` | GBN / SR，均 Reno | 256 KiB |
-| 拥塞控制差异 | `T2-cc-tahoe` / `T2-cc-reno` | `configs/loss-5pct.json` | 均 SR / Tahoe·Reno | 128 KiB |
-| 高时延 | `T3-high-delay` | `configs/high-delay.json` | SR / Reno | 128 KiB |
+| 拥塞控制差异 | `T3-cc-tahoe` / `T3-cc-reno` | `configs/high-delay-loss.json` | 均 SR / Tahoe·Reno | 128 KiB |
+| 高时延（1% 丢包） | `T3-delay-1pct` | `configs/high-delay.json` | SR / Reno | 128 KiB |
 | 乱序 | `T4-reorder` | `configs/reorder-10pct.json` | SR / Reno | 256 KiB |
 | 延迟 ACK | `T5-delayed-ack` | `configs/delayed-ack.json` | SR / Reno | 256 KiB |
 | 慢接收方 | `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB |
@@ -263,6 +263,8 @@ elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes
 
 `scripts/plot_windows.py --input results/raw --output results/figures` 把每份 CSV 渲染成一张独立 SVG（不依赖任何第三方绘图库），可直接嵌入报告 PDF。
 
+加 `--compare` 会额外按场景叠加一张对比图；配合 `--compare-prefix 2` 可以把 `T3-cc-tahoe` 和 `T3-cc-reno` 合并成同一张 `cwnd` 曲线图，正是报告里 Tahoe/Reno 对比需要的形式。`--compare-key` 可切换为 `rwnd` 或 `flight`。
+
 ## 6. 对比实验
 
 report 至少包含下列图表或表格：
@@ -270,6 +272,48 @@ report 至少包含下列图表或表格：
 1. 停等、GBN、SR 在 T0、T1、T2 下的完成时间和有效吞吐量。
 2. GBN 与 SR 在相同丢包序列下的重传字节数。
 3. Tahoe 与 Reno 的 `cwnd`—时间曲线（T2 场景 `cwnd` 指标已有，曲线由 `scripts/plot_windows.py` 生成）。
+4. 不同 `window_packets` 对吞吐量和缓存占用的影响。
+5. 不同 `receive_buffer_bytes` 对 `rwnd` 和发送速率的影响（T7 慢消费者场景即为此设计）。
+6. 不同延迟下自适应 RTO 的变化（T3 高时延场景）。
+7. 双向同时发送时两个方向的 goodput 和重传率（T8 场景）。
+
+对比实验必须固定文件、Payload 大小、随机种子和网络条件，只改变待比较的协议参数。
+
+`configs/matrix.json` 已按这个原则组织，`scripts/run_matrix.py` + `scripts/summarize_results.py --aggregate` 一次跑完并把结果整理成
+`runs/successes/goodput_mean/median/stdev` 表格。当前基线数据（本机回环，3 次重复）可用于报告对照：
+
+| 场景 | ARQ / 拥塞控制 | goodput 中位数 | 重传 | 超时 |
+| --- | --- | ---: | ---: | ---: |
+| T0-ideal | GBN / Reno | 23.0 MB/s | 0 | 0 |
+| T0-ideal | SR / Reno | 22.5 MB/s | 0 | 0 |
+| T0-ideal | 停等 / none | 9.0 MB/s（64 KiB） | 0 | 0 |
+| T1 (1% 丢包) | GBN / Reno | 23.2 MB/s | 20 | 0 |
+| T1 (1% 丢包) | SR / Reno | 22.5 MB/s | 2 | 0 |
+| T2 (5% 丢包) | GBN / Reno | 207 KB/s | 39 | 5 |
+| T2 (5% 丢包) | SR / Reno | 599 KB/s | 12 | 2 |
+
+结论要点：
+
+- 1% 丢包下两者都很快，但重传量差 10 倍（20 vs 2），GBN 用「多发」换来了和 SR 相同的吞吐量。
+- 5% 丢包下差距拉开到 2.9 倍，因为 GBN 每次丢失都要重发整个窗口，而窗口往往还没被后续 ACK 覆盖。
+- 本机回环的绝对数值远高于真实网络，报告应主要比较**同环境内的相对差异**，不要把这些数字当作链路吞吐量。
+- Tahoe 与 Reno 的差异**取决于链路**：回环上无法区分，高时延链路上 Reno 稳定占优。矩阵里的 `T3-cc-*` 因此改到 `configs/high-delay-loss.json`（单向 40 ms + 5% 丢包），回环数据保留在下方作为反例。
+
+**回环（RTT ≈ 0）无法区分。** 在 5% 随机丢包的回环配置上，中位数是 599.6 KB/s 与 592.3 KB/s，差异落在标准差内。受控实验（1 MiB、`cwnd` 初始 32 MSS、只丢第 20 个报文一次、各 3 次）同样分不开：Tahoe 7.28 / 6.62 / 7.27 MB/s，Reno 6.92 / 6.81 / 3.79 MB/s，两者都只有 1 次快速重传。原因是回环 RTT 只有微秒级，Tahoe 把 `cwnd` 降到 1 MSS 后，慢启动几个往返就补回来了。
+
+**高时延链路可以区分（矩阵当前配置）。** `T3-cc-*`，单向 40 ms、5% 丢包、128 KiB、各 3 次：
+
+| 算法 | goodput 均值 | 中位数 | 标准差 | 重传 | 超时 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tahoe | 22085.8 B/s | 22091.8 | 19.4 | 9.0 | 3.0 |
+| Reno | 22716.2 B/s | 22743.2 | 57.7 | 8.0 | 2.0 |
+
+Reno 的中位数高 **2.9%**，两组样本**没有重叠**（Reno 均值减一个标准差 22658 > Tahoe 均值加一个标准差 22105），超时也少一次。差距不大但可复现，这是可以写进报告的结论：在高时延链路上，Reno 的快速恢复避免了 Tahoe 那种「降回 1 MSS 再慢启动」的代价。
+
+**画图。** `scripts/plot_windows.py --compare --compare-prefix 2` 会把 `T3-cc-tahoe` 与 `T3-cc-reno` 的 6 条 `cwnd` 曲线合并到同一张 `compare-T3-cc-cwnd.svg` 上，直接用于报告的对比图。
+
+**结论边界**：回环上的「两者一样快」不是算法等价，而是测量条件不足以暴露差异。报告应同时给出两组数据并解释原因，只挑有利的一组是不成立的。
+
 4. 不同 `window_packets` 对吞吐量和缓存占用的影响。
 5. 不同 `receive_buffer_bytes` 对 `rwnd` 和发送速率的影响（T7 慢消费者场景即为此设计）。
 6. 不同延迟下自适应 RTO 的变化（T3 高时延场景）。
