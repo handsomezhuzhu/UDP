@@ -320,6 +320,104 @@ ACK 不能因为延迟策略丢失：`ack_deadline` 参与 `next_wait()` 的计�
 
 这个结果说明「延迟 ACK 一定提高吞吐量」是错的，也说明**实验必须报告所用链路**。早期版本曾记录「回环下延迟 ACK 使吞吐量腰斩」，那是用 Windows `time.monotonic()`（约 15.6 ms 分辨率）测量 15 ms 级传输产生的量化误差，不是协议行为；指标改用 `time.perf_counter()` 后该结论不成立。
 
+## 7. RTT、RTO 和 Karn 算法
+
+### 7.1 RTT 样本
+
+发送方只使用「未被重传报文」的确认来更新 RTT。若报文发生过重传，收到它的 ACK 时不采集 RTT 样本，这就是 Karn 算法，避免无法判断 ACK 对应哪一次发送。
+
+实现见 `src/rudp/rto.py`：`RttEstimator.sample()` 只由从未重传过的报文段调用（`retransmission_count == 0`），退避由 `backoff()` 单独处理。
+
+### 7.2 平滑估计
+
+第一次有效样本为 `R` 时：
+
+```text
+SRTT = R
+RTTVAR = R / 2
+RTO = SRTT + 4 * RTTVAR
+```
+
+后续样本为 `R` 时：
+
+```text
+RTTVAR = (1 - beta) * RTTVAR + beta * abs(SRTT - R)
+SRTT = (1 - alpha) * SRTT + alpha * R
+RTO = SRTT + 4 * RTTVAR
+```
+
+推荐 `alpha = 1/8`、`beta = 1/4`，并限制：
+
+```text
+RTO_MIN = 200 ms
+RTO_MAX = 3 s
+INITIAL_RTO = 1 s
+```
+
+这些值是实验起点，不是协议正确性的前提。高延迟场景需要在报告中说明参数改变。
+
+### 7.3 指数退避
+
+超时后：
+
+```text
+RTO = min(2 * RTO, RTO_MAX)
+```
+
+确认取得新的发送进展后，再使用新的 RTT 样本恢复 RTO 估计。快速重传不必增加 RTO，除非之后发生真正超时。
+
+## 8. 流量控制
+
+接收缓存容量为 `receive_capacity`，当前已缓存字节为 `receive_buffer_bytes`：
+
+```text
+rwnd = max(receive_capacity - receive_buffer_bytes, 0)
+```
+
+接收端每次发送 ACK 时携带 `rwnd`。应用层消费缓存数据后，如果新窗口足够让对端继续发送，就发送窗口更新 ACK。
+
+实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 保存已按序交付、但被消费者延迟处理的记录，`ReceiveWindow` 同时统计 backlog 和 SR 乱序缓存，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
+
+窗口更新规则为：
+
+```text
+if previous_rwnd == 0:                       send_window_update()
+elif previous_rwnd < MSS <= rwnd:            send_window_update()
+elif rwnd - previous_rwnd >= threshold:      send_window_update()
+```
+
+第三条的 `threshold` 取 `max(1, min(2 * MSS, capacity // 2))`。这里有两处容易写错：
+
+1. **阈值必须能被达到**。经典规则是「增长两个 MSS」，但如果接收缓存本身就小于两个 MSS，窗口永远增长不到这个量，更新 ACK 就永远不发。所以阈值要按缓存容量封顶。
+2. **必须处理「窗口非零但装不下下一条记录」的情形**。缓存刚好等于一个记录大小时，接收方通告的往往是个非零但不够的值（例如 447 字节，而下一条记录 512 字节）。此时不能只靠「从零窗口恢复」这一条规则，而要在窗口重新能容纳一个完整报文时（`previous < MSS <= rwnd`）立即更新。
+
+上述两条缺失时会出现真实死锁：发送方被非零但过小的窗口阻塞，探测定时器又只在 `peer_rwnd == 0` 时启动，双方都健康却只能等到空闲超时。这个死锁是随机化模糊测试（`scripts/fuzz_transfer.py`）发现的。
+
+`transport.consumer_delay_ms`（CLI 为 `--read-delay-ms`）让已交付记录在 backlog 中停留指定毫秒，用来模拟「接收方应用读得慢」的实验场景；对端因此会看到 `rwnd` 收缩、甚至降到一个 MSS 以下而暂停发送。
+
+### 8.1 零窗口探测
+
+```text
+if send_blocked_by_window() and has_more_to_send() and probe_timer.expired():
+    send PROBE | ACK with no payload
+    probe_timer.restart()
+```
+
+其中：
+
+```text
+send_blocked_by_window = peer_rwnd <= 0
+                         or (pending_queue and len(pending_queue[0]) > peer_rwnd)
+has_more_to_send       = pending_queue or outstanding or (outbound file not finished)
+```
+
+探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
+
+两个判定都必须包含额外的条件：
+
+- `has_more_to_send` 要包含「本地还有未读完的文件」，因为窗口可能在「确认了最后一个在途报文」的那个 ACK 上归零，此时队列和 `outstanding` 都为空，但文件远未传完；
+- `send_blocked_by_window` 不能只判断 `peer_rwnd == 0`，非零但装不下下一条记录的窗口同样阻塞发送，且更需要探测，因为没有任何数据在途会触发重传定时器。
+
 ## 9. 拥塞控制
 
 拥塞窗口和接收窗口共同限制发送速度。建议将 `cwnd`、`ssthresh` 和状态转换写成独立类，便于运行 Tahoe/Reno 对比。
