@@ -10,6 +10,13 @@ import time
 
 from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_RST, FLAG_SYN
 from .fault_injector import FaultInjector
+from .options import (
+    NegotiatedOptions,
+    OptionError,
+    decode as decode_options,
+    encode as encode_options,
+    negotiate,
+)
 from .packet import Packet, PacketError, decode, encode
 from .sequence import add
 
@@ -34,15 +41,6 @@ class HandshakeError(TimeoutError):
 
 class ProtocolStateError(RuntimeError):
     """Raised when a packet is not valid for the current connection state."""
-
-
-@dataclass(slots=True)
-class NegotiatedOptions:
-    max_payload: int = 1200
-    receive_buffer_bytes: int = 65536
-    arq_mode: int = 0
-    cc_mode: int = 0
-    sack_bits: int = 0
 
 
 @dataclass(slots=True)
@@ -87,6 +85,24 @@ class Connection:
                 continue
             return packet
 
+    def _abort(self, reason: str) -> None:
+        """Best-effort RST and local closed state for unrecoverable errors."""
+
+        try:
+            if self.peer is not None and self.connection_id:
+                self._send(
+                    Packet(
+                        flags=FLAG_RST,
+                        connection_id=self.connection_id,
+                        sequence_number=self.send_next,
+                        ack_number=self.receive_next,
+                        payload=reason.encode("utf-8")[:200],
+                    )
+                )
+        except OSError:
+            pass
+        self.state = ConnectionState.RESET
+
     def connect(
         self,
         peer: tuple[str, int],
@@ -101,6 +117,7 @@ class Connection:
         self.peer = peer
         self.connection_id = secrets.randbits(32) or 1
         self.options = options or NegotiatedOptions()
+        option_payload = encode_options(self.options)
         self.send_next = secrets.randbits(32)
         initial_sequence = self.send_next
         self.state = ConnectionState.SYN_SENT
@@ -113,6 +130,7 @@ class Connection:
                     sequence_number=initial_sequence,
                     ack_number=0,
                     receive_window=self.options.receive_buffer_bytes,
+                    payload=option_payload,
                 )
             )
             try:
@@ -123,6 +141,12 @@ class Connection:
                 continue
             if packet.ack_number != add(initial_sequence):
                 continue
+            try:
+                peer_options = decode_options(packet.payload)
+                self.options = negotiate(self.options, peer_options)
+            except OptionError as error:
+                self._abort(str(error))
+                raise HandshakeError(f"handshake option negotiation failed: {error}") from error
 
             self.receive_next = add(packet.sequence_number)
             self.send_next = add(initial_sequence)
@@ -166,7 +190,26 @@ class Connection:
                 continue
 
             self.peer = address
+            try:
+                peer_options = decode_options(packet.payload)
+                negotiated = negotiate(self.options, peer_options)
+            except OptionError:
+                try:
+                    self._send(
+                        Packet(
+                            flags=FLAG_RST,
+                            connection_id=packet.connection_id,
+                            sequence_number=packet.sequence_number,
+                            ack_number=add(packet.sequence_number),
+                        )
+                    )
+                except (OSError, ProtocolStateError):
+                    pass
+                continue
+
             self.connection_id = packet.connection_id
+            self.options = negotiated
+            option_payload = encode_options(self.options)
             self.receive_next = add(packet.sequence_number)
             self.send_next = secrets.randbits(32)
             initial_sequence = self.send_next
@@ -180,6 +223,7 @@ class Connection:
                         sequence_number=initial_sequence,
                         ack_number=self.receive_next,
                         receive_window=self.options.receive_buffer_bytes,
+                        payload=option_payload,
                     )
                 )
                 try:
