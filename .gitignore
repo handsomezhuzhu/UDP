@@ -10,3 +10,5 @@ results/raw/
 results/tables/
 results/figures/
 received-*.bin
+*.part
+.tmp-cli/
