@@ -30,36 +30,57 @@
 | U-RX-01 | 接收缓存 | SR 乱序缓存后按序交付 |
 | U-RX-02 | 接收缓存 | 重复数据不重复交付 |
 | U-RX-03 | 接收缓存 | 窗口外数据不进入缓存 |
-| U-TIMER-01 | 定时器 | 超时只重传尚未确认报文 |
-| U-TIMER-02 | RTO | RTT 样本和指数退避更新正确 |
+| U-RX-04 | 接收缓存 | GBN 接收端乱序丢弃、重复包计数（`test_go_back_n.py`） |
+| U-OPT-01 | 握手选项 | TLV 编解码往返、空 Payload 视为默认参数（`test_options.py`） |
+| U-OPT-02 | 握手选项 | 协商取较小值；ARQ 模式不一致时拒绝（`test_options.py`） |
+| U-OPT-03 | 握手选项 | 非法 TLV 与不支持的版本被拒绝（`test_options.py`） |
+| U-TIMER-01 | 定时器 | 超时只重传尚未确认报文（`test_go_back_n.py`） |
+| U-RTO-01 | RTO | 首样本、平滑、退避和上下界（`test_rto.py`） |
+| U-RTO-02 | RTO | 非法（负数、NaN）样本被拒绝（`test_rto.py`） |
 | U-CC-01 | 拥塞控制 | 慢启动和拥塞避免增长正确 |
 | U-CC-02 | 拥塞控制 | Tahoe 超时和快速重传减窗正确 |
 | U-CC-03 | 拥塞控制 | Reno 快速恢复状态转移正确 |
 | U-FLOW-01 | 流量控制 | 接收缓存满时通告零窗口 |
 | U-FLOW-02 | 流量控制 | 窗口恢复后发送方继续发送 |
+| U-FAULT-01 | 故障注入 | 全丢包率不发包、重复与乱序顺序正确（`test_fault_injector.py`） |
+| U-METRIC-01 | 指标 | 摘要含吞吐量与 RTT 统计，可落盘（`test_metrics.py`） |
+| U-CONF-01 | 配置 | 合法配置加载、非法参数与 BOM 处理（`test_config.py`） |
 
 ### 2.2 双端集成测试
 
 集成测试启动真实 A、B 端点，使用本机回环、局域网或虚拟机网络。测试日志中必须记录 A、B 的绑定地址和对端地址，证明测试经过 UDP socket。
 
-| 编号 | 场景 | 预期结果 |
-| --- | --- | --- |
-| I-CONN-01 | 无丢包三次握手 | 双端进入 `ESTABLISHED` |
-| I-CONN-02 | SYN 丢失 | A 重发 SYN，最终建立连接 |
-| I-CONN-03 | SYN-ACK 丢失 | B 重发 SYN-ACK，最终建立连接 |
-| I-CONN-04 | 最终 ACK 丢失 | B 重发 SYN-ACK，A 重发最终 ACK |
-| I-DATA-01 | 小文件无丢包 | SHA-256 一致 |
-| I-DATA-02 | 大文件无丢包 | 内容、长度、哈希一致 |
-| I-DATA-03 | 双向同时传输 | 两个方向均完成且哈希一致 |
-| I-DATA-04 | DATA 丢失 | 触发超时或快速重传，最终一致 |
-| I-DATA-05 | ACK 丢失 | 发送方重传，接收方不重复交付 |
-| I-DATA-06 | DATA 重复 | 应用层只收到一次 |
-| I-DATA-07 | DATA 乱序 | GBN 丢弃并恢复；SR 缓存后恢复 |
-| I-DATA-08 | DATA 损坏 | 坏数据不交付，后续重传恢复 |
-| I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 |
-| I-CLOSE-02 | 同时关闭 | 双端进入 TIME-WAIT 后退出 |
-| I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 |
-| I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 恢复 |
+| 编号 | 场景 | 预期结果 | 对应测试 |
+| --- | --- | --- | --- |
+| I-CONN-01 | 无丢包三次握手 | 双端进入 `ESTABLISHED` | `test_connection.py` |
+| I-CONN-02 | 握手选项协商 | 双端使用相同 ARQ 模式与较小窗口 | `test_windowed_transfer.py` |
+| I-CONN-03 | 真实 UDP 数据报 | 编码后的报文经 socket 往返后可完全解码 | `test_udp_socket.py` |
+| I-DATA-01 | 小文件无丢包（停等） | SHA-256 一致 | `test_file_transfer.py` |
+| I-DATA-02 | 无丢包 GBN 大文件 | 内容、长度、哈希一致 | `test_windowed_transfer.py` |
+| I-DATA-03 | 无丢包 SR 大文件 | 内容、长度、哈希一致 | `test_windowed_transfer.py` |
+| I-DATA-04 | 空文件 | 只传 `FILE_META` 与 `FILE_END`，哈希一致 | `test_windowed_transfer.py` |
+| I-DATA-05 | DATA 丢失 | 触发超时重传，最终一致 | `test_windowed_transfer.py` |
+| I-DATA-06 | ACK 丢失 | 发送方重传，接收方不重复交付 | `test_stop_and_wait.py`、`test_windowed_transfer.py` |
+| I-DATA-07 | DATA 乱序 | SR 缓存后恢复，哈希一致 | `test_windowed_transfer.py` |
+| I-DATA-08 | 顺序双向传输 | 两个方向先后完成且哈希一致 | `test_windowed_transfer.py` |
+| I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
+| I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | 待补充 |
+| I-CLOSE-02 | 同时关闭 | 双端进入 TIME-WAIT 后退出 | 待补充 |
+| I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | 待补充 |
+| I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 恢复 | 待补充 |
+
+上表中 `I-CLOSE-*` 与 `I-FLOW-*` 场景已由实现覆盖（`Connection.close` 的重传、`PROBE` 探测与窗口通告），但尚未写成独立的自动化集成用例，属于后续补充项；报告中不应把它们列为「已有测试证据」。
+
+### 2.3 测试命令
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m unittest discover -s tests/unit -v
+python -m unittest discover -s tests/integration -v
+python -m unittest discover -s tests -v
+```
+
+集成测试全部使用真实 `127.0.0.1` UDP socket，不依赖 mock socket。故障场景通过覆写 `FaultInjector.transmit` 的测试子类实现确定性丢包，不依赖随机概率。
 
 ## 3. 故障注入
 
@@ -98,6 +119,12 @@ input_file_sha256
 
 随机故障使用固定种子。固定序号丢包用于验证确定性场景，例如只丢失序号 10；随机丢包用于观察统计性能。
 
+`scripts/run_scenario.py` 会把上述配置路径、随机种子、输入与输出 SHA-256、A/B 两端返回码和 stderr 一起写入 `results/raw/<run_id>/summary.json`，因此一次运行的完整上下文不会丢失。
+
+### 3.3 乱序注入的实现
+
+`reorder_rate` 采用「扣留—释放」方式：命中乱序的报文被暂存，下一报文立即发出，随后立刻补发被扣留的报文。接收端因此在线上真实观察到「后发先至」，而不是在进程内重排函数调用顺序。该实现同步、无需额外线程，故障注入器仍只影响 `sendto` 之前的真实数据报。若扣留的报文长期没有后续报文触发释放，可调用 `FaultInjector.flush()` 主动释放。
+
 ## 4. 网络条件矩阵
 
 每个条件至少运行三次，并保存每次原始日志。
@@ -114,6 +141,24 @@ input_file_sha256
 | T7 慢接收方 | 0% | 20 ms | 0 ms | 0% | 10 Mbps | 零窗口和窗口更新 |
 
 Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境不能修改路由器，就使用项目内的故障注入器完成确定性丢包、延迟和损坏测试，并在报告中区分两种实验来源。
+
+### 4.1 仓库内已实现的场景
+
+`configs/matrix.json` 定义的场景与配置文件对应关系如下（每个场景默认重复 3 次）：
+
+| 场景名 | 配置文件 | 模式 / 拥塞控制 | 文件大小 | 说明 |
+| --- | --- | --- | ---: | --- |
+| `T0-ideal` | `configs/no_loss.json` | SR / Reno | 256 KiB | 理想链路，测最高吞吐量 |
+| `T0-ideal-stop` | `configs/no_loss.json` | 停等 / none | 64 KiB | 停等基线 |
+| `T1-loss-1pct-gbn` | `configs/loss-1pct.json` | GBN / Reno | 256 KiB | 1% 丢包下 GBN 行为 |
+| `T1-loss-1pct-sr` | `configs/loss-1pct.json` | SR / Reno | 256 KiB | 1% 丢包下 SR 行为 |
+| `T2-loss-5pct-gbn` | `configs/loss-5pct.json` | GBN / Tahoe | 256 KiB | 5% 丢包下 GBN 与 Tahoe |
+| `T2-loss-5pct-sr` | `configs/loss-5pct.json` | SR / Reno | 256 KiB | 5% 丢包下 SR 与 Reno |
+| `T4-reorder-sr` | `configs/reorder-10pct.json` | SR / Reno | 256 KiB | 10% 乱序 + 1% 损坏 + 2% 重复 |
+| `T3-high-delay` | `configs/high-delay.json` | SR / Reno | 128 KiB | 单向 40 ms 固定时延 |
+| `T8-duplex` | `configs/loss-1pct.json` | SR / Reno | 128 KiB | 双向同时传输 |
+
+带宽与抖动（T5—T7）需要虚拟机或路由器侧的 `tc netem` 支持，仓库内的故障注入器不模拟带宽限制，报告中必须区分这两类实验来源。
 
 Python 本地测试命令、端到端运行命令和微基准约定见 [Python 实现约定](./python.md)。
 
@@ -150,20 +195,17 @@ packet_loss_recovery = retransmissions / injected_lost_packets
 
 ### 5.3 日志字段
 
-每个事件至少输出以下 CSV 字段：
+每次运行由 `--log` 输出一个 JSON 摘要，字段与 `src/rudp/metrics.py` 的 `TransferMetrics.summary()` 一致：
 
 ```text
-time_ms,role,direction,event,seq,ack,sack,rwnd,cwnd,
-flight,payload_bytes,retransmissions,rtt_ms,rto_ms,reason
+role,mode,cc,duration_ms,bytes_total,bytes_delivered,goodput_bytes_per_s,
+bytes_sent,bytes_received,data_packets_sent,data_packets_received,
+ack_packets_sent,ack_packets_received,retransmissions,fast_retransmits,
+timeouts,duplicate_data,out_of_order,checksum_errors,unknown_packets,
+rwnd_min,rwnd_max,cwnd_min,cwnd_max,rtt_avg_ms,rtt_min_ms,rtt_max_ms,rtt_samples
 ```
 
-每次运行还需要一个 summary 文件：
-
-```text
-run_id,mode,cc,seed,file_bytes,duration_ms,goodput_bps,
-sent_packets,ack_packets,retransmitted_packets,avg_rtt_ms,
-sha256_match,success,close_reason
-```
+`scripts/run_scenario.py` 在此之上再记录 `run_id`、场景名、随机种子、输入/输出 SHA-256、A/B 两端返回码与 stderr，写入 `results/raw/<run_id>/summary.json`。`scripts/summarize_results.py` 把全部摘要归并成 31 列的 CSV。
 
 ## 6. 对比实验
 
@@ -215,14 +257,16 @@ sha256_match,success,close_reason
 
 ## 8. 实验结果保存
 
-建议目录如下：
+运行脚本自动创建以下目录：
 
 ```text
 results/
-├─ raw/          每次运行的原始日志和 summary
-├─ tables/       清洗后的 CSV
-├─ figures/      曲线和对比图
+├─ raw/          每次运行一个子目录：input.bin、a.json、b.json、summary.json
+├─ tables/       summarize_results.py 生成的 summary.csv
+├─ figures/      曲线和对比图（由报告阶段生成）
 └─ README.md     实验环境、命令和结果说明
 ```
 
 原始日志要保留配置和输入文件哈希。图表可以重新生成，不能只提交图片而没有可追溯的原始数据。
+
+`results/` 默认被 `.gitignore` 忽略，提交材料时需要单独打包原始数据，或在 `results/README.md` 中给出重新生成全部数据的完整命令。

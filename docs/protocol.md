@@ -155,18 +155,31 @@ B → A  SYN-ACK(seq=iss_b, ack=iss_a+1, payload=options)
 A → B  ACK(seq=send_next_a, ack=iss_b+1)
 ```
 
-握手 Payload 使用简单的 TLV 参数：
+握手 Payload 使用简单的 TLV 参数。编码为 1 字节 `options_version`（当前为 `1`），随后是若干个 `type(1) | length(1) | value(length)` 三元组：
 
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| `max_payload` | `uint16` | 最大应用 Payload |
-| `receive_buffer` | `uint32` | 接收缓存字节数 |
-| `arq_mode` | `uint8` | `0=stop-and-wait, 1=GBN, 2=SR` |
-| `cc_mode` | `uint8` | `0=none, 1=Tahoe, 2=Reno` |
-| `sack_bits` | `uint8` | V1 为 0，V2 为 32 |
-| `options_version` | `uint8` | 参数编码版本 |
+| 参数 | 类型 | 长度 | 说明 |
+| --- | --- | ---: | --- |
+| `max_payload` | `uint16` | 2 | 最大应用 Payload，必须提供 |
+| `receive_buffer` | `uint32` | 4 | 接收缓存字节数 |
+| `arq_mode` | `uint8` | 1 | `0=stop-and-wait, 1=GBN, 2=SR` |
+| `cc_mode` | `uint8` | 1 | `0=none, 1=Tahoe, 2=Reno` |
+| `sack_bits` | `uint8` | 1 | 停等与 GBN 为 0，SR 为 32 |
+| `window_packets` | `uint8` | 1 | 最大在途报文数 |
 
-双方对参数取兼容范围的交集。若不能达成一致，发送 `RST` 并记录协商失败原因。
+编码实现见 `src/rudp/options.py`。`max_payload` 是唯一必须出现的参数；缺少其它参数时使用默认值。Payload 为空表示对端只支持默认参数，此时双方按本地配置的默认值通信。
+
+双方对参数取兼容范围的交集：
+
+```text
+max_payload      = min(本地, 对端)
+receive_buffer   = min(本地, 对端)
+sack_bits        = min(本地, 对端)
+window_packets   = min(本地, 对端)
+cc_mode          = min(本地, 对端)      # 取更保守的算法
+arq_mode         必须完全相同
+```
+
+`arq_mode` 不一致说明两端的接收逻辑不兼容（GBN 接收方会丢弃 SR 发送方的乱序包，导致无限重传），因此**不允许降级**：收到不兼容选项的一端立即发送 `RST` 并终止握手，错误原因写入日志。其它 TLV 非法（未知类型、长度不符、版本不支持）同样回 `RST`。
 
 SYN、SYN-ACK 和最终 ACK 都需要超时重传。重复收到 SYN-ACK 时，A 重发最终 ACK；B 在收到重复 SYN 时重发 SYN-ACK。
 
@@ -241,6 +254,15 @@ sendable = effective_window - bytes_in_flight
 | 5 | `STATUS` | 进度、错误码或状态信息 |
 
 文件名只保留文件名部分，不接受路径分隔符和 `..`。接收端根据 `transfer_id` 和 `offset` 写入临时文件，收到 `FILE_END` 后计算 SHA-256，校验通过再改名为最终文件。
+
+实现细节（`src/rudp/file_transfer.py`）：
+
+- 临时文件命名为 `.<输出名>.<transfer_id>.part`，与目标文件同目录，保证 `os.replace` 是原子替换。
+- 只接受 `Path(name).name == name` 且不为 `.`、`..` 的文件名，防止路径穿越。
+- 每收到一个 `FILE_CHUNK` 都校验 `offset` 等于已接收字节数，并拒绝超过 `FILE_META` 声明大小的数据。
+- 只有 `FILE_END` 的大小、摘要与 `FILE_META` 一致，并且累计 SHA-256 匹配时，才把临时文件改名为目标文件；任何异常都会删除临时文件。
+- 同一连接上出现第二个 `transfer_id` 或重复的 `FILE_META` 视为协议错误，直接终止传输。
+- `CONTROL` 和 `STATUS` 记录在本版本中被接受但不处理，为后续扩展保留。
 
 V1 要求一个应用记录可以放入一个 DATA Payload。需要传输更大的控制消息时，后续版本再增加应用层分片，不能在 V1 中默默截断。
 
