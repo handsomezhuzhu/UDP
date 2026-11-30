@@ -86,6 +86,10 @@ def _validate(config: Config) -> Config:
         raise ValueError("RTO values must satisfy 0 < min <= initial <= max")
     if config.timer.ack_delay_ms < 0:
         raise ValueError("ack_delay_ms cannot be negative")
+    if config.timer.ack_delay_ms >= config.timer.min_rto_ms:
+        # Holding an ACK longer than the shortest retransmission timeout would
+        # make the sender retransmit data the receiver already has.
+        raise ValueError("ack_delay_ms must be smaller than min_rto_ms")
     if config.timer.time_wait_ms < 0:
         raise ValueError("time_wait_ms cannot be negative")
     if not 0 <= config.timer.linger_ms <= 60000:
