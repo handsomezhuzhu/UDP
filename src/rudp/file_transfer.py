@@ -25,13 +25,17 @@ import time
 from typing import Iterator
 
 from .application.records import (
+    CONTROL_NAMES,
     ApplicationRecord,
+    ControlCommand,
     RECORD_HEADER_SIZE,
     RecordError,
     RecordKind,
     decode as decode_record,
     encode as encode_record,
+    make_control,
     make_file_meta,
+    parse_control,
     parse_file_meta,
 )
 from .arq.go_back_n import GoBackNReceiver, GoBackNSender
@@ -170,6 +174,10 @@ class InboundStream:
         self.transfer_id: int | None = None
         self.expected_size: int | None = None
         self.done = False
+        # Set when the peer sends CANCEL; the session turns it into a
+        # TransferError so the caller sees a definite outcome instead of a
+        # silent truncation.
+        self.cancelled: str | None = None
 
     def feed(self, payload: bytes) -> None:
         if self.done:
@@ -179,6 +187,10 @@ class InboundStream:
             record = decode_record(payload)
         except RecordError as error:
             raise TransferError(f"malformed application record: {error}") from error
+
+        if record.kind is RecordKind.CONTROL:
+            self._handle_control(record)
+            return
 
         if self.assembler is None:
             if record.kind is not RecordKind.FILE_META:
@@ -202,11 +214,29 @@ class InboundStream:
             self.done = True
         elif record.kind is RecordKind.FILE_META:
             raise TransferError("duplicate FILE_META after file data")
-        # CONTROL and STATUS records are accepted and ignored by this version.
+        # STATUS records are accepted and ignored by this version.
+
+    def _handle_control(self, record: ApplicationRecord) -> None:
+        try:
+            command = parse_control(record)
+        except RecordError as error:
+            raise TransferError(f"malformed control record: {error}") from error
+        self.cancelled = CONTROL_NAMES[command]
+        if command is ControlCommand.CANCEL:
+            raise TransferError("peer cancelled the transfer")
 
     def abort(self) -> None:
         if self.assembler is not None and not self.assembler.finished:
             self.assembler.abort()
+
+    def __del__(self) -> None:
+        # A stream that is abandoned without abort() would leave its part file
+        # open (and on disk) until interpreter shutdown.
+        if not self.done:
+            try:
+                self.abort()
+            except Exception:  # noqa: BLE001 - nothing useful to do while dying
+                pass
 
 
 class TransferSession:
@@ -286,6 +316,7 @@ class TransferSession:
         # zero. A conforming sender never does this; recording it turns a
         # silent accounting drift into something the run summary can show.
         self.window_violations = 0
+        self.cancelled_reason = ""
         # Delayed ACK (algorithm 6.1): hold the ACK for ack_delay_ms at most,
         # and never for more than two in-order segments. Zero means every
         # accepted segment is acknowledged immediately, which is the V1 rule.
@@ -339,6 +370,22 @@ class TransferSession:
         self.send_metrics.bytes_total = self.outbound.total_size
         self.send_metrics.started_at = _now()
         return self.send_metrics
+
+    def cancel(self, reason: str = "") -> None:
+        """Send a CANCEL control record for the current outbound transfer.
+
+        The receiver turns this into an immediate, explicit failure instead
+        of waiting for the idle timeout, and deletes its partial file. The
+        record travels as ordinary reliable data, so it cannot overtake the
+        chunks that precede it.
+        """
+
+        if self.outbound is None:
+            raise TransferError("no outbound transfer to cancel")
+        self.sender.queue(
+            encode_record(make_control(self.outbound.transfer_id, ControlCommand.CANCEL))
+        )
+        self.cancelled_reason = reason
 
     def receive_file(self, output: Path) -> TransferMetrics:
         """Configure an incoming file transfer."""
