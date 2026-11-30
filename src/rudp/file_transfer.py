@@ -40,6 +40,7 @@ from .congestion_control import CongestionAlgorithm, CongestionController
 from .config import Config
 from .connection import Connection
 from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST, FLAG_SYN
+from .constants import RECV_BUFFER_SIZE
 from .flow_control import ReceiveWindow
 from .metrics import TransferMetrics, _now
 from .packet import Packet, PacketError, decode
@@ -710,7 +711,7 @@ class TransferSession:
         previous = self.connection.sock.gettimeout()
         self.connection.sock.settimeout(max(0.0, wait))
         try:
-            datagram, address = self.connection.sock.recvfrom(2048)
+            datagram, address = self.connection.sock.recvfrom(RECV_BUFFER_SIZE)
         except (socket.timeout, BlockingIOError):
             return None
         except ConnectionResetError:

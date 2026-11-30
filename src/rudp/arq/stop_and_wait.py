@@ -8,6 +8,7 @@ import time
 
 from ..connection import Connection, ProtocolStateError
 from ..constants import FLAG_ACK, FLAG_DATA
+from ..constants import RECV_BUFFER_SIZE
 from ..packet import Packet, PacketError, decode, encode
 from ..sequence import add
 
@@ -27,7 +28,7 @@ class StopAndWaitReceiver:
         previous_timeout = self.connection.sock.gettimeout()
         self.connection.sock.settimeout(timeout)
         try:
-            datagram, address = self.connection.sock.recvfrom(2048)
+            datagram, address = self.connection.sock.recvfrom(RECV_BUFFER_SIZE)
         except socket.timeout:
             return None
         finally:
@@ -94,7 +95,7 @@ class StopAndWaitSender:
                     break
                 self.connection.sock.settimeout(remaining)
                 try:
-                    datagram, address = self.connection.sock.recvfrom(2048)
+                    datagram, address = self.connection.sock.recvfrom(RECV_BUFFER_SIZE)
                 except socket.timeout:
                     break
                 if address != self.connection.peer:

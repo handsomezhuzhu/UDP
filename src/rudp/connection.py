@@ -9,6 +9,7 @@ import socket
 import time
 
 from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_RST, FLAG_SYN
+from .constants import RECV_BUFFER_SIZE
 from .fault_injector import FaultInjector
 from .options import (
     NegotiatedOptions,
@@ -76,7 +77,7 @@ class Connection:
                 raise HandshakeError("connection handshake timed out")
             self.sock.settimeout(remaining)
             try:
-                datagram, address = self.sock.recvfrom(2048)
+                datagram, address = self.sock.recvfrom(RECV_BUFFER_SIZE)
             except ConnectionResetError:
                 # On Windows an ICMP port-unreachable (the peer closed its
                 # socket, or a firewall rejected the datagram) surfaces as
@@ -190,7 +191,7 @@ class Connection:
         self.sock.settimeout(None)
 
         while True:
-            datagram, address = self.sock.recvfrom(2048)
+            datagram, address = self.sock.recvfrom(RECV_BUFFER_SIZE)
             try:
                 packet = decode(datagram)
             except PacketError:
