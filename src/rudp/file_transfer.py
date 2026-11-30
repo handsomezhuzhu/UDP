@@ -476,8 +476,11 @@ class TransferSession:
         metrics = self.send_metrics
         if metrics is None:
             return
-        cwnd = self.controller.cwnd if self.controller is not None else self.capacity
-        metrics.observe_cwnd(cwnd)
+        # Without a congestion controller there is no cwnd to report; the send
+        # budget is limited by peer_rwnd alone, so recording the local receive
+        # capacity here would invent a window that never took part in sending.
+        if self.controller is not None:
+            metrics.observe_cwnd(self.controller.cwnd)
         metrics.observe_rwnd(self.peer_rwnd)
 
     def _record_window_sample(self) -> None:
@@ -485,7 +488,7 @@ class TransferSession:
 
         if self.send_metrics is None:
             return
-        cwnd = self.controller.cwnd if self.controller is not None else self.capacity
+        cwnd = self.controller.cwnd if self.controller is not None else 0
         self.send_metrics.observe_window(
             cwnd, self.peer_rwnd, self.sender.in_flight_bytes
         )
