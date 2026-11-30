@@ -116,7 +116,8 @@ python -m rudp_endpoint \
     "receive_buffer_bytes": 65536,
     "window_packets": 32,
     "max_retransmissions": 12,
-    "idle_timeout_ms": 30000
+    "idle_timeout_ms": 30000,
+    "consumer_delay_ms": 0
   },
   "timer": {
     "initial_rto_ms": 1000,
@@ -152,6 +153,7 @@ python -m rudp_endpoint \
 - `0 < min_rto_ms <= initial_rto_ms <= max_rto_ms`。
 - `max_retransmissions` 在 `[1, 1000]`，`idle_timeout_ms > 0`。
 - `linger_ms` 在 `[0, 60000]`，默认 1500 ms。
+- `consumer_delay_ms` 在 `[0, 60000]`，默认 0（不人为延迟消费）。
 - 发送端和接收端协商出的参数必须取双方兼容范围。
 - 故障率必须在 `[0, 1]`，`delay_ms >= 0`。
 - 配置文件可以带 UTF-8 BOM（读取使用 `utf-8-sig`）。

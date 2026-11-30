@@ -16,6 +16,7 @@ class TransportConfig:
     window_packets: int = 32
     max_retransmissions: int = 12
     idle_timeout_ms: int = 30000
+    consumer_delay_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +76,8 @@ def _validate(config: Config) -> Config:
         raise ValueError("max_retransmissions must be between 1 and 1000")
     if config.transport.idle_timeout_ms <= 0:
         raise ValueError("idle_timeout_ms must be positive")
+    if not 0 <= config.transport.consumer_delay_ms <= 60000:
+        raise ValueError("consumer_delay_ms must be between 0 and 60000")
     if not (
         0 < config.timer.min_rto_ms
         <= config.timer.initial_rto_ms

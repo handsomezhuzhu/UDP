@@ -6,7 +6,7 @@
 
 - 当前版本：`0.2.0`
 - 语言与依赖：Python 3.10+，只使用标准库
-- 测试：72 个单元/集成测试，全部基于真实回环 UDP socket
+- 测试：77 个单元/集成测试，全部基于真实回环 UDP socket
 - 文档：[技术文档索引](docs/README.md)、[变更日志](CHANGELOG.md)
 
 ## 1. 功能一览
@@ -18,7 +18,7 @@
 | 停等协议 | `src/rudp/arq/stop_and_wait.py` | V1 基线，单报文在途、超时重传 |
 | Go-Back-N | `src/rudp/arq/go_back_n.py` | 累计 ACK、基准定时器、整窗回退 |
 | Selective Repeat | `src/rudp/arq/selective_repeat.py` | 乱序缓存、32 位 SACK 位图、单包重传 |
-| 流量控制 | `src/rudp/flow_control.py`、接收窗口通告 | `receive_window` 字节通告 + 零窗口探测 |
+| 流量控制 | `src/rudp/flow_control.py`、接收窗口通告 | `receive_window` 字节通告 + 零窗口探测 + 慢消费者模拟 |
 | 拥塞控制 | `src/rudp/congestion_control.py` | 慢启动、拥塞避免、Tahoe / Reno、快速重传与快速恢复 |
 | RTT / RTO | `src/rudp/rto.py` | RFC 6298 平滑估计、Karn 算法、指数退避、上下界钳制 |
 | 双工传输引擎 | `src/rudp/file_transfer.py` | 单事件循环同时驱动收发两个方向，ACK 可捎带 |
@@ -44,7 +44,7 @@ python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 127.0.0.1:9002 --inp
     --mode sr --cc reno --config configs/no_loss.json --log results/raw/a.json
 ```
 
-把 `--config` 换成 `configs/loss-5pct.json`、`configs/reorder-10pct.json` 或 `configs/high-delay.json` 即可复现丢包、乱序和时延场景。
+把 `--config` 换成 `configs/loss-5pct.json`、`configs/reorder-10pct.json`、`configs/high-delay.json` 或 `configs/slow-consumer.json` 即可复现丢包、乱序、时延和慢接收方场景。
 
 ### 2.2 双向同时传输
 
@@ -71,6 +71,7 @@ python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 127.0.0.1:9002 `
 | `--cc none\|tahoe\|reno` | 否 | 拥塞控制，默认取配置文件中的算法 |
 | `--config FILE` | 否 | JSON 配置 |
 | `--log FILE` | 否 | 运行摘要（JSON，含所有指标） |
+| `--read-delay-ms N` | 否 | 把收到的记录延迟 N 毫秒再消费，用于模拟慢接收方（覆盖 `transport.consumer_delay_ms`） |
 | `--close-timeout` | 否 | FIN 单次等待时间，默认 0.2 s |
 | `--quiet` | 否 | 不打印摘要，只写 `--log` |
 
@@ -84,7 +85,7 @@ python -m unittest discover -s tests/unit -v
 python -m unittest discover -s tests/integration -v
 ```
 
-集成测试全部启动真实 UDP socket 和真实的 A/B 子进程：握手、停等、GBN、SR、丢包/ACK 丢失恢复、乱序恢复、空文件、顺序双向、同时双向、收尾 ACK 丢失重传，以及命令行入口的端到端用例。
+集成测试全部启动真实 UDP socket 和真实的 A/B 子进程：握手、停等、GBN、SR、丢包/ACK 丢失恢复、乱序恢复、空文件、顺序双向、同时双向、收尾 ACK 丢失重传、慢消费者下的窗口收缩与窗口更新、零窗口探测、FIN 丢失重传，以及命令行入口的端到端用例。
 
 ## 4. 实验
 
@@ -95,7 +96,7 @@ $env:PYTHONPATH = "src"
 python scripts/run_scenario.py --scenario T2-loss-5pct --config configs/loss-5pct.json `
     --mode sr --cc reno --size 262144 --repeats 3 --out results/raw
 
-# 场景矩阵（configs/matrix.json 定义了 9 个场景 × 3 次）
+# 场景矩阵（configs/matrix.json 定义了 10 个场景 × 3 次）
 python scripts/run_matrix.py --matrix configs/matrix.json --out results/raw
 
 # 汇总为 CSV 并打印吞吐量统计
@@ -123,7 +124,7 @@ src/
    ├─ metrics.py             传输指标与 JSON 摘要
    ├─ file_transfer.py       双工传输引擎（文件切片/重组/校验）
    └─ application/records.py 应用层记录格式
-configs/                     场景配置（无丢包、1%、5%、乱序、高时延、矩阵）
+configs/                     场景配置（无丢包、1%、5%、乱序、高时延、慢消费者、矩阵）
 scripts/                     文档审计、微基准、场景运行与汇总
 tests/unit, tests/integration
 docs/                        设计、协议、算法、测试、贡献说明

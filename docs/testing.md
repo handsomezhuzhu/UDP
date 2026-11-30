@@ -64,12 +64,12 @@
 | I-DATA-07 | DATA 乱序 | SR 缓存后恢复，哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-08 | 顺序双向传输 | 两个方向先后完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
-| I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | 待补充 |
+| I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
 | I-CLOSE-02 | 同时关闭 | 双端进入 TIME-WAIT 后退出 | 待补充 |
-| I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | 待补充 |
-| I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 恢复 | 待补充 |
+| I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | `test_flow_control.py` |
+| I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 或窗口更新恢复 | `test_flow_control.py` |
 
-上表中 `I-CLOSE-*` 与 `I-FLOW-*` 场景已由实现覆盖（`Connection.close` 的重传、`PROBE` 探测与窗口通告），但尚未写成独立的自动化集成用例，属于后续补充项；报告中不应把它们列为「已有测试证据」。
+上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）仍未写成独立用例，属于后续补充项，报告中不应把它列为「已有测试证据」。
 
 ### 2.3 测试命令
 
@@ -157,8 +157,9 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 | `T4-reorder-sr` | `configs/reorder-10pct.json` | SR / Reno | 256 KiB | 10% 乱序 + 1% 损坏 + 2% 重复 |
 | `T3-high-delay` | `configs/high-delay.json` | SR / Reno | 128 KiB | 单向 40 ms 固定时延 |
 | `T8-duplex` | `configs/loss-1pct.json` | SR / Reno | 128 KiB | 双向同时传输 |
+| `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB | 接收方每 100 ms 才消费一批数据，接收缓存 4 KiB |
 
-带宽与抖动（T5—T7）需要虚拟机或路由器侧的 `tc netem` 支持，仓库内的故障注入器不模拟带宽限制，报告中必须区分这两类实验来源。
+带宽与抖动（T5、T6）需要虚拟机或路由器侧的 `tc netem` 支持，仓库内的故障注入器不模拟带宽限制，报告中必须区分这两类实验来源。
 
 Python 本地测试命令、端到端运行命令和微基准约定见 [Python 实现约定](./python.md)。
 

@@ -15,6 +15,7 @@ sender keeps its window full, instead of being discarded by a send-only loop.
 
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 import os
 from pathlib import Path
@@ -189,9 +190,14 @@ class TransferSession:
         cc: str | None = None,
         send_metrics: TransferMetrics | None = None,
         receive_metrics: TransferMetrics | None = None,
+        consumer_delay_ms: int | None = None,
     ) -> None:
         if mode not in SUPPORTED_MODES:
             raise ValueError("mode must be stop, gbn or sr")
+        if consumer_delay_ms is None:
+            consumer_delay_ms = config.transport.consumer_delay_ms
+        if not 0 <= consumer_delay_ms <= 60000:
+            raise ValueError("consumer_delay_ms must be between 0 and 60000")
         self.connection = connection
         self.config = config
         self.mode = mode
@@ -233,6 +239,15 @@ class TransferSession:
         self.duplicate_acks = 0
         self.last_ack_signature: tuple[int, int] | None = None
         self.fast_retransmitted_for: tuple[int, int] | None = None
+        # A slow consumer is simulated by holding delivered records for a
+        # while before handing them to the file assembler. The held bytes
+        # count against the receive window, which is what makes the zero
+        # window path and the window-update ACK observable in the lab.
+        self.consumer_delay = consumer_delay_ms / 1000.0
+        self.backlog: deque[tuple[float, bytes]] = deque()
+        self.backlog_bytes = 0
+        self.last_advertised_window: int | None = None
+        self.window_update_threshold = max(1, 2 * self.payload_limit)
 
     # -- configuration ---------------------------------------------------
 
@@ -304,6 +319,7 @@ class TransferSession:
         try:
             while True:
                 now = time.monotonic()
+                self._drain_backlog(now)
                 if self._flush_new_data(now):
                     self.ack_pending = False
                 if self.ack_pending:
@@ -365,6 +381,7 @@ class TransferSession:
                 if packet.sequence_number == self.connection.receive_next:
                     self.connection.receive_next = add(self.connection.receive_next)
                 self.peer_fin = True
+                self._drain_backlog(time.monotonic(), force=True)
                 self.ack_pending = True
             elif packet.flags & FLAG_DATA:
                 self.ack_pending = True
@@ -388,12 +405,51 @@ class TransferSession:
         return self._send_done() and self._receive_done()
 
     def _buffered_bytes(self) -> int:
+        buffered = self.backlog_bytes
         if isinstance(self.receiver, SelectiveRepeatReceiver):
-            return self.receiver.buffered_bytes
-        return 0
+            buffered += self.receiver.buffered_bytes
+        return buffered
 
     def _advertised_window(self) -> int:
         return max(0, self.capacity - self._buffered_bytes())
+
+    def _drain_backlog(self, now: float, force: bool = False) -> None:
+        """Hand held records to the assembler once the consumer "wakes up".
+
+        ``force`` is used when the peer sent FIN: no more data can arrive, so
+        waiting for the simulated consumer delay would only risk a spurious
+        "peer closed before sending the whole file" error.
+        """
+
+        if not self.backlog:
+            return
+        while self.backlog and (
+            force or now - self.backlog[0][0] >= self.consumer_delay
+        ):
+            _, payload = self.backlog.popleft()
+            self.backlog_bytes -= len(payload)
+            if self.inbound is not None:
+                self.inbound.feed(payload)
+        self._maybe_send_window_update()
+
+    def _maybe_send_window_update(self) -> None:
+        """Tell the peer when a previously closed window reopens.
+
+        Without this the sender only learns about the reopened window from
+        its one-second probe, so a slow consumer would cap throughput at one
+        window per probe interval.
+        """
+
+        window = self._advertised_window()
+        previous = self.last_advertised_window
+        if previous is None:
+            self.last_advertised_window = window
+            return
+        if window <= previous:
+            return
+        if previous == 0 or window - previous >= self.window_update_threshold:
+            self.ack_pending = True
+        self.last_advertised_window = window
 
     def _next_wait(self, now: float) -> float:
         deadlines: list[float] = []
@@ -402,6 +458,8 @@ class TransferSession:
             deadlines.append(deadline)
         if self.peer_rwnd == 0 and (self.sender.pending or self.sender.outstanding):
             deadlines.append(self.last_probe + 1.0)
+        if self.backlog:
+            deadlines.append(self.backlog[0][0] + self.consumer_delay)
         wait = 0.2 if not deadlines else max(0.0, min(min(deadlines) - now, 0.5))
         injector = self.connection.fault_injector
         if injector is not None and getattr(injector, "has_held_datagram", False):
@@ -434,6 +492,7 @@ class TransferSession:
             if isinstance(self.receiver, SelectiveRepeatReceiver)
             else 0
         )
+        window = self._advertised_window()
         self.connection._send(
             Packet(
                 flags=FLAG_ACK,
@@ -441,9 +500,10 @@ class TransferSession:
                 sequence_number=self.connection.send_next,
                 ack_number=self.connection.receive_next,
                 sack_bitmap=sack_bitmap,
-                receive_window=self._advertised_window(),
+                receive_window=window,
             )
         )
+        self.last_advertised_window = window
         if self.receive_metrics is not None:
             self.receive_metrics.ack_packets_sent += 1
 
@@ -521,6 +581,7 @@ class TransferSession:
             if packet.sequence_number == self.connection.receive_next:
                 self.connection.receive_next = add(self.connection.receive_next)
             self.peer_fin = True
+            self._drain_backlog(now, force=True)
             self.ack_pending = True
             progressed = True
         if packet.flags & FLAG_DATA:
@@ -618,10 +679,13 @@ class TransferSession:
                     pass
                 else:
                     metrics.out_of_order += 1
-            metrics.observe_rwnd(self._advertised_window())
 
+        received_at = time.monotonic()
         for payload in delivered:
-            self.inbound.feed(payload)
+            self.backlog.append((received_at, payload))
+            self.backlog_bytes += len(payload)
+        if metrics is not None:
+            metrics.observe_rwnd(self._advertised_window())
         return bool(delivered)
 
     # -- timers ----------------------------------------------------------
@@ -747,6 +811,7 @@ def transfer(
     receive_path: Path | None = None,
     send_metrics: TransferMetrics | None = None,
     receive_metrics: TransferMetrics | None = None,
+    consumer_delay_ms: int | None = None,
     timeout: float | None = None,
 ) -> tuple[TransferMetrics | None, TransferMetrics | None]:
     """Run an optional send and an optional receive direction concurrently.
@@ -763,6 +828,7 @@ def transfer(
         cc,
         send_metrics=send_metrics,
         receive_metrics=receive_metrics,
+        consumer_delay_ms=consumer_delay_ms,
     )
     if send_path is not None:
         session.send_file(send_path)
