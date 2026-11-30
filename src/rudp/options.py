@@ -162,9 +162,17 @@ def negotiate(local: NegotiatedOptions, peer: NegotiatedOptions | None) -> Negot
         return local
     if local.arq_mode != peer.arq_mode:
         raise OptionError("ARQ mode mismatch")
+    max_payload = min(local.max_payload, peer.max_payload)
+    receive_buffer = min(local.receive_buffer_bytes, peer.receive_buffer_bytes)
+    # A receiver whose buffer is smaller than one maximum segment would
+    # advertise a window that can never fit a full packet. The negotiating
+    # sides cannot fix each other's buffer, so shrink the shared MSS instead:
+    # that keeps the advertised window usable by at least one segment.
+    if receive_buffer < max_payload:
+        max_payload = max(1, receive_buffer)
     return NegotiatedOptions(
-        max_payload=min(local.max_payload, peer.max_payload),
-        receive_buffer_bytes=min(local.receive_buffer_bytes, peer.receive_buffer_bytes),
+        max_payload=max_payload,
+        receive_buffer_bytes=receive_buffer,
         arq_mode=local.arq_mode,
         cc_mode=min(local.cc_mode, peer.cc_mode),
         sack_bits=min(local.sack_bits, peer.sack_bits),
