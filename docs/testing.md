@@ -47,6 +47,8 @@
 | U-FAULT-01 | 故障注入 | 全丢包率不发包、重复与乱序顺序正确（`test_fault_injector.py`） |
 | U-METRIC-01 | 指标 | 摘要含吞吐量与 RTT 统计，可落盘（`test_metrics.py`） |
 | U-CONF-01 | 配置 | 合法配置加载、非法参数与 BOM 处理（`test_config.py`） |
+| U-OPT-04 | 握手选项 | 接收缓存小于一个报文时收缩协商出的 `max_payload`（`test_options.py`） |
+| U-APP-01 | 应用记录 | `FILE_META` 放不进单个 Payload 时本地报错并说明所需字节数（`test_file_transfer.py`） |
 
 ### 2.2 双端集成测试
 
@@ -67,6 +69,7 @@
 | I-DATA-08 | 顺序双向传输 | 两个方向先后完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-10 | 延迟 ACK 传输 | 20 ms 延迟下传输成功、无多余超时，且 ACK 数少于 DATA 数 | `test_delayed_ack.py` |
+| I-ERR-01 | 本地配置错误 | 发送端建不起传输时发 RST，对端立刻失败而不是等空闲超时 | `test_windowed_transfer.py` |
 | I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
 | I-CLOSE-02 | 同时关闭 | 双端先互认 FIN 再进 `TIME-WAIT`，一个往返内完成 | `test_flow_control.py` |
 | I-CLOSE-03 | TIME-WAIT 内重传 FIN | 关窗前的重复 FIN 会收到新的 ACK | `test_flow_control.py` |

@@ -173,11 +173,15 @@ A → B  ACK(seq=send_next_a, ack=iss_b+1)
 ```text
 max_payload      = min(本地, 对端)
 receive_buffer   = min(本地, 对端)
+if receive_buffer < max_payload:          # 窗口放不下一个完整报文
+    max_payload  = receive_buffer
 sack_bits        = min(本地, 对端)
 window_packets   = min(本地, 对端)
-cc_mode          = min(本地, 对端)      # 取更保守的算法
+cc_mode          = min(本地, 对端)        # 取更保守的算法
 arq_mode         必须完全相同
 ```
+
+最后那条 `max_payload` 收缩规则是必需的：如果接收缓存比一个最大报文还小，通告出去的窗口永远装不下一个包，发送方会一直等到空闲超时。双方无法改变对方的缓存大小，只能把共用的 MSS 缩小到窗口以内。
 
 `arq_mode` 不一致说明两端的接收逻辑不兼容（GBN 接收方会丢弃 SR 发送方的乱序包，导致无限重传），因此**不允许降级**：收到不兼容选项的一端立即发送 `RST` 并终止握手，错误原因写入日志。其它 TLV 非法（未知类型、长度不符、版本不支持）同样回 `RST`。
 
