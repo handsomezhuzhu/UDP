@@ -41,6 +41,8 @@ COLUMNS = [
     "duplicate_data",
     "out_of_order",
     "checksum_errors",
+    "unknown_packets",
+    "window_violations",
     "rtt_avg_ms",
     "rtt_min_ms",
     "rtt_max_ms",
