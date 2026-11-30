@@ -8,7 +8,8 @@
     {"name": "T2-loss-5pct-sr", "config": "configs/loss-5pct.json", "mode": "sr", "cc": "reno", "size": 262144},
     {"name": "T4-reorder-sr", "config": "configs/reorder-10pct.json", "mode": "sr", "cc": "reno", "size": 262144},
     {"name": "T3-high-delay", "config": "configs/high-delay.json", "mode": "sr", "cc": "reno", "size": 131072},
-    {"name": "T8-duplex", "config": "configs/loss-1pct.json", "mode": "sr", "cc": "reno", "size": 131072, "duplex": true}
+    {"name": "T8-duplex", "config": "configs/loss-1pct.json", "mode": "sr", "cc": "reno", "size": 131072, "duplex": true},
+    {"name": "T7-slow-consumer", "config": "configs/slow-consumer.json", "mode": "sr", "cc": "reno", "size": 65536}
   ],
   "repetitions": 3
 }
