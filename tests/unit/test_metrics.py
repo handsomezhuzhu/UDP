@@ -10,14 +10,18 @@ class MetricsTests(unittest.TestCase):
     def test_summary_contains_goodput_and_rtt(self) -> None:
         metrics = TransferMetrics(role="A", mode="sr", cc="reno", bytes_total=1000)
         metrics.bytes_delivered = 1000
-        metrics.started_at -= 1.0
+        # Pin both timestamps so the goodput assertion cannot depend on how
+        # fast the test machine happens to be.
+        metrics.started_at = 1000.0
+        metrics.finished_at = 1002.0
         metrics.observe_rtt(0.1)
         metrics.observe_rtt(0.3)
 
         summary = metrics.summary()
 
         self.assertEqual(summary["bytes_delivered"], 1000)
-        self.assertGreaterEqual(summary["goodput_bytes_per_s"], 1000)
+        self.assertEqual(summary["duration_ms"], 2000.0)
+        self.assertEqual(summary["goodput_bytes_per_s"], 500.0)
         self.assertEqual(summary["rtt_avg_ms"], 200)
         self.assertEqual(summary["rtt_samples"], 2)
 
