@@ -75,7 +75,15 @@ class Connection:
             if remaining <= 0:
                 raise HandshakeError("connection handshake timed out")
             self.sock.settimeout(remaining)
-            datagram, address = self.sock.recvfrom(2048)
+            try:
+                datagram, address = self.sock.recvfrom(2048)
+            except ConnectionResetError:
+                # On Windows an ICMP port-unreachable (the peer closed its
+                # socket, or a firewall rejected the datagram) surfaces as
+                # WSAECONNRESET on the *next* recvfrom of a UDP socket. It is
+                # a single-packet event, not a broken socket: keep waiting so
+                # the handshake can still complete on a later retry.
+                continue
             if self.peer is not None and address != self.peer:
                 continue
             try:
@@ -216,7 +224,9 @@ class Connection:
             initial_sequence = self.send_next
             self.state = ConnectionState.SYN_RECEIVED
 
-            for _ in range(retries):
+            attempts = 0
+            while attempts < retries:
+                attempts += 1
                 self._send(
                     Packet(
                         flags=FLAG_SYN | FLAG_ACK,
@@ -231,6 +241,26 @@ class Connection:
                     response = self._receive(time.monotonic() + timeout)
                 except (HandshakeError, socket.timeout):
                     continue
+                if response.flags == FLAG_SYN:
+                    # The peer never saw our SYN-ACK and retransmitted its
+                    # SYN. That is evidence it is still alive and still
+                    # trying, so restart the budget instead of counting this
+                    # toward the failure limit; otherwise a lossy handshake
+                    # makes both ends give up while the other is still
+                    # retrying.
+                    attempts = 0
+                    continue
+                if response.flags & FLAG_DATA:
+                    # Data can only arrive after the peer considers the
+                    # connection established, so our final ACK was delivered
+                    # or the peer moved on regardless. Treat it as an
+                    # implicit confirmation rather than making both ends
+                    # wait for a retransmission of a packet that is already
+                    # irrelevant.
+                    self.send_next = add(initial_sequence)
+                    self.state = ConnectionState.ESTABLISHED
+                    self.sock.settimeout(None)
+                    return
                 if response.flags != FLAG_ACK:
                     continue
                 if response.ack_number != add(initial_sequence):
@@ -331,7 +361,7 @@ class Connection:
                     break
                 try:
                     packet = self._receive(time.monotonic() + min(remaining, 0.2))
-                except (HandshakeError, socket.timeout):
+                except (HandshakeError, socket.timeout, ConnectionResetError):
                     continue
                 if packet.flags & FLAG_FIN:
                     self._send(

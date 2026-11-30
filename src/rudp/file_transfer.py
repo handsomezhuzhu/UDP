@@ -39,7 +39,7 @@ from .arq.selective_repeat import SelectiveRepeatReceiver, SelectiveRepeatSender
 from .congestion_control import CongestionAlgorithm, CongestionController
 from .config import Config
 from .connection import Connection
-from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST
+from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST, FLAG_SYN
 from .flow_control import ReceiveWindow
 from .metrics import TransferMetrics, _now
 from .packet import Packet, PacketError, decode
@@ -414,6 +414,19 @@ class TransferSession:
         except OSError:
             pass
 
+    def _resend_final_ack(self) -> None:
+        """Re-acknowledge the peer's SYN so it can leave SYN-RECEIVED."""
+
+        self.connection._send(
+            Packet(
+                flags=FLAG_ACK,
+                connection_id=self.connection.connection_id,
+                sequence_number=self.connection.send_next,
+                ack_number=self.connection.receive_next,
+                receive_window=self._advertised_window(),
+            )
+        )
+
     # -- state queries ---------------------------------------------------
 
     def _linger(self) -> None:
@@ -700,6 +713,10 @@ class TransferSession:
             datagram, address = self.connection.sock.recvfrom(2048)
         except (socket.timeout, BlockingIOError):
             return None
+        except ConnectionResetError:
+            # See Connection._receive: a transient ICMP unreachable must not
+            # end the transfer; the retransmission timer recovers the packet.
+            return None
         finally:
             self.connection.sock.settimeout(previous)
 
@@ -721,6 +738,13 @@ class TransferSession:
         if packet.flags & FLAG_RST:
             reason = packet.payload.decode("utf-8", errors="replace")
             raise TransferError(f"peer reset the connection: {reason}")
+        if packet.flags & FLAG_SYN and packet.flags & FLAG_ACK:
+            # The peer is still in SYN-RECEIVED because our final ACK was
+            # lost. It will keep retransmitting SYN-ACK and then give up
+            # while we are already sending data, so answer it again - the
+            # same duplicate-ACK rule TCP uses.
+            self._resend_final_ack()
+            return True
 
         progressed = False
         if packet.flags & FLAG_PROBE:
