@@ -68,12 +68,20 @@ class PlotTests(unittest.TestCase):
                 "10.000,2400,65536,1200\n",
                 encoding="utf-8",
             )
+            # A duplex run also writes the receive direction with a suffix.
+            receive_trace = run_dir / "a-window-receive.csv"
+            receive_trace.write_text(
+                "elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes\n"
+                "0.000,0,65536,0\n",
+                encoding="utf-8",
+            )
             figures = root / "figures"
 
             self.assertEqual(plot_main(["--input", str(root), "--output", str(figures)]), 0)
             produced = sorted(figures.glob("*.svg"))
-            self.assertEqual(len(produced), 1)
-            ET.parse(produced[0])
+            self.assertEqual(len(produced), 2)
+            for figure in produced:
+                ET.parse(figure)
 
     def test_main_reports_missing_traces(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

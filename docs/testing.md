@@ -219,7 +219,7 @@ elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes
 125.000,8464,4096,1200
 ```
 
-采样在每次发送尝试之后进行（此时 `flight_bytes` 才有意义），间隔 10 ms、上限 4000 点。`scripts/run_scenario.py` 默认对 A、B 两端都开启 trace，双向运行时接收方向写到 `*-receive.csv`，避免覆盖。
+采样在每次发送尝试之后进行（此时 `flight_bytes` 才有意义），间隔 10 ms、上限 4000 点。使用 `--cc none` 时没有拥塞窗口，`cwnd_bytes` 恒为 0、`cwnd_min/cwnd_max` 保持为空，避免把接收缓存容量伪装成拥塞窗口。`scripts/run_scenario.py` 默认对 A、B 两端都开启 trace，双向运行时接收方向写到 `*-receive.csv`，避免覆盖；绘图脚本同时匹配两种文件名。
 
 `scripts/plot_windows.py --input results/raw --output results/figures` 把每份 CSV 渲染成一张独立 SVG（不依赖任何第三方绘图库），可直接嵌入报告 PDF。
 

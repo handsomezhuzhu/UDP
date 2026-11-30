@@ -115,7 +115,9 @@ def main(argv: list[str] | None = None) -> int:
     if not raw_dir.is_dir():
         parser.error(f"input directory does not exist: {raw_dir}")
 
-    traces = sorted(raw_dir.rglob("*-window.csv"))
+    # Duplex runs write the receive direction as ``<role>-window-receive.csv``,
+    # so the pattern has to allow a suffix after "-window".
+    traces = sorted(raw_dir.rglob("*-window*.csv"))
     if not traces:
         print("no window traces found; rerun scenarios with scripts/run_scenario.py")
         return 1
