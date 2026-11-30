@@ -85,6 +85,32 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("does not exist", result.stderr)
 
+    def test_invalid_read_delay_is_a_usage_error(self) -> None:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "rudp_endpoint",
+                "--role",
+                "A",
+                "--bind",
+                "127.0.0.1:0",
+                "--peer",
+                "127.0.0.1:9",
+                "--input",
+                "README.md",
+                "--read-delay-ms",
+                "999999",
+            ],
+            cwd=REPO_ROOT,
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--read-delay-ms", result.stderr)
+
     def test_two_processes_transfer_a_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
