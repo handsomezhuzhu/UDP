@@ -40,7 +40,7 @@ from .congestion_control import CongestionAlgorithm, CongestionController
 from .config import Config
 from .connection import Connection
 from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST
-from .metrics import TransferMetrics
+from .metrics import TransferMetrics, _now
 from .packet import Packet, PacketError, decode
 from .rto import RttEstimator
 from .sequence import add, before
@@ -299,7 +299,7 @@ class TransferSession:
         self.send_metrics.mode = self.mode
         self.send_metrics.cc = self.cc_name
         self.send_metrics.bytes_total = self.outbound.total_size
-        self.send_metrics.started_at = time.monotonic()
+        self.send_metrics.started_at = _now()
         return self.send_metrics
 
     def receive_file(self, output: Path) -> TransferMetrics:
@@ -314,7 +314,7 @@ class TransferSession:
             )
         self.receive_metrics.mode = self.mode
         self.receive_metrics.cc = self.cc_name
-        self.receive_metrics.started_at = time.monotonic()
+        self.receive_metrics.started_at = _now()
         return self.receive_metrics
 
     # -- public loop -----------------------------------------------------
@@ -693,6 +693,7 @@ class TransferSession:
         if self.send_metrics is not None:
             self.send_metrics.ack_packets_received += 1
 
+        send_base_before = self.sender.send_base
         if self.mode == "sr":
             assert isinstance(self.sender, SelectiveRepeatSender)
             segments_before = dict(self.sender.outstanding)
@@ -716,15 +717,21 @@ class TransferSession:
 
         acked_bytes = self.sender.last_acked_bytes
         self.connection.send_next = self.sender.send_next
-        if acked_bytes <= 0:
-            signature = (packet.ack_number, packet.sack_bitmap)
-            if signature == self.last_ack_signature:
-                self.duplicate_acks += 1
-            else:
-                self.duplicate_acks = 1
-                self.last_ack_signature = signature
-            if self.duplicate_acks == 3 and self.fast_retransmitted_for != signature:
-                self.fast_retransmitted_for = signature
+
+        # Duplicate-ACK counting follows RFC 5681: an ACK that does not
+        # advance the cumulative ACK is a duplicate even when its SACK bitmap
+        # reports new out-of-order data. Treating SACK progress as "new data"
+        # reset the counter before it could reach three, so fast retransmit
+        # never fired in selective-repeat mode - which silently made Tahoe and
+        # Reno identical and left recovery entirely to timeouts.
+        advanced = self.sender.send_base != send_base_before
+        if not advanced and packet.ack_number == send_base_before:
+            self.duplicate_acks += 1
+            if (
+                self.duplicate_acks == 3
+                and self.fast_retransmitted_for != packet.ack_number
+            ):
+                self.fast_retransmitted_for = packet.ack_number
                 if self.controller is not None:
                     self.controller.on_fast_retransmit()
                 fast_packets = self.sender.fast_retransmit(now)
@@ -732,8 +739,6 @@ class TransferSession:
                     self.connection._send(fast_packet)
                 if self.send_metrics is not None:
                     self.send_metrics.fast_retransmits += len(fast_packets)
-                return bool(fast_packets)
-            return False
 
         for segment in acknowledged_segments:
             if segment.retransmission_count == 0:
@@ -741,13 +746,14 @@ class TransferSession:
                 self.rtt.sample(sample)
                 if self.send_metrics is not None:
                     self.send_metrics.observe_rtt(sample)
-        if self.controller is not None:
+        if acked_bytes > 0 and self.controller is not None:
             self.controller.on_new_ack(acked_bytes)
-        self.duplicate_acks = 0
-        self.last_ack_signature = None
-        self.fast_retransmitted_for = None
+        if advanced:
+            self.duplicate_acks = 0
+            self.last_ack_signature = None
+            self.fast_retransmitted_for = None
         self.connection.send_next = self.sender.send_next
-        return True
+        return bool(acknowledged_segments)
 
     def _on_data(self, packet: Packet) -> bool:
         assert self.inbound is not None

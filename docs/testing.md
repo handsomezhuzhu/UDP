@@ -43,6 +43,7 @@
 | U-FLOW-01 | 流量控制 | 接收缓存满时通告零窗口 |
 | U-FLOW-02 | 流量控制 | 窗口恢复后发送方继续发送 |
 | U-ACK-04 | 延迟 ACK | 延迟为 0 时立即确认；延迟为正时首包挂起、次包立即确认；乱序包立即确认；`ack_deadline` 参与 `next_wait()`（`test_delayed_ack.py`） |
+| U-ACK-05 | 重复 ACK | 仅 SACK 进展的 ACK 仍计为重复；累计推进才清零；同一 `ack_number` 只触发一次快速重传（`test_duplicate_ack.py`） |
 | U-FAULT-01 | 故障注入 | 全丢包率不发包、重复与乱序顺序正确（`test_fault_injector.py`） |
 | U-METRIC-01 | 指标 | 摘要含吞吐量与 RTT 统计，可落盘（`test_metrics.py`） |
 | U-CONF-01 | 配置 | 合法配置加载、非法参数与 BOM 处理（`test_config.py`） |
@@ -71,6 +72,7 @@
 | I-CLOSE-03 | TIME-WAIT 内重传 FIN | 关窗前的重复 FIN 会收到新的 ACK | `test_flow_control.py` |
 | I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | `test_flow_control.py` |
 | I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 或窗口更新恢复 | `test_flow_control.py` |
+| I-FLOW-03 | 窗口关闭且无在途数据 | 文件未读完时仍持续发送 PROBE | `test_flow_control.py` |
 
 上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）与 `I-CLOSE-03`（TIME-WAIT 内重传 FIN）也有用例。同时关闭必须先确认对端的 FIN 再等自己的 ACK；测试断言一个往返内完成（<300 ms），而重试退避至少要 3×100 ms。TIME-WAIT 时长默认 250 ms 并在文档中说明了它不是 TCP 的 2×MSL，报告应如实引用这两个数字。
 
@@ -211,6 +213,8 @@ timeouts,duplicate_data,out_of_order,checksum_errors,unknown_packets,
 rwnd_min,rwnd_max,cwnd_min,cwnd_max,rtt_avg_ms,rtt_min_ms,rtt_max_ms,
 rtt_samples,window_samples
 ```
+
+`goodput_bytes_per_s` 在没有有效测量时为 `null` 而不是 0：接收端未解码 `FILE_META` 前交付字节数为 0，而 Windows 的 `time.monotonic()` 分辨率约 15.6 ms，256 KiB 回环传输只占一个时钟刻度。把这两种情况都当成 0 或 16 ms 会把吞吐量算成 0 或几十 MB/s 的噪声。指标时间戳因此改用 `time.perf_counter()`（协议定时器仍用 `time.monotonic()`）。
 
 `scripts/run_scenario.py` 在此之上再记录 `run_id`、场景名、随机种子、输入/输出 SHA-256、A/B 两端返回码与 stderr，写入 `results/raw/<run_id>/summary.json`。`scripts/summarize_results.py` 把全部摘要归并成 31 列的 CSV，并用 `--aggregate`（默认 `results/tables/aggregate.csv`）按场景与角色输出三次重复的统计量：`runs`、`successes`、`goodput_mean/median/stdev`、`retransmissions_mean`、`timeouts_mean`、`rtt_avg_mean`、`cwnd_max_mean`、`rwnd_min_mean`、`wall_clock_mean`。只有一次运行时 `goodput_stdev` 留空——把单样本的标准差写成 0 会让人以为测量完全稳定。
 
