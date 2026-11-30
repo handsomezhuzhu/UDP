@@ -314,5 +314,80 @@ class WindowedTransferTests(unittest.TestCase):
                     thread.join(timeout=1)
 
 
+    def test_local_configuration_error_resets_the_peer(self) -> None:
+        """An unstartable transfer must not leave the peer waiting.
+
+        A payload too small to carry FILE_META fails before any data is sent.
+        Without a RST the receiver would sit until its idle timeout, which
+        looks like a network fault instead of a local configuration mistake.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "a-long-enough-name-for-the-meta-record.bin"
+            target = root / "target.bin"
+            source.write_bytes(b"x" * 1024)
+            config = make_config()
+            # 43 bytes is smaller than FILE_META for this file name.
+            tiny = Config(
+                transport=TransportConfig(
+                    max_payload=43,
+                    receive_buffer_bytes=64,
+                    window_packets=4,
+                    max_retransmissions=5,
+                    idle_timeout_ms=15000,
+                ),
+                timer=config.timer,
+                congestion=config.congestion,
+                fault_injection=config.fault_injection,
+            )
+            options = NegotiatedOptions(
+                max_payload=43,
+                receive_buffer_bytes=64,
+                arq_mode=2,
+                cc_mode=0,
+                sack_bits=32,
+                window_packets=4,
+            )
+            receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sender_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            receiver_socket.bind(("127.0.0.1", 0))
+            sender_socket.bind(("127.0.0.1", 0))
+            receiver = Connection(receiver_socket)
+            sender = Connection(sender_socket)
+            errors: list[BaseException] = []
+
+            def receive_side() -> None:
+                try:
+                    receiver.accept(options=options, retries=60, timeout=0.08)
+                    receive_file(receiver, target, tiny, "sr", "none")
+                except BaseException as error:  # noqa: BLE001
+                    errors.append(error)
+
+            thread = threading.Thread(target=receive_side)
+            thread.start()
+            started = time.monotonic()
+            try:
+                sender.connect(
+                    receiver_socket.getsockname(), options=options, retries=60, timeout=0.08
+                )
+                with self.assertRaises(Exception):
+                    send_file(sender, source, tiny, "sr", "none")
+                thread.join(timeout=10)
+                elapsed = time.monotonic() - started
+                self.assertFalse(thread.is_alive(), "peer kept waiting for data")
+                self.assertEqual(len(errors), 1)
+                self.assertIn("reset", str(errors[0]).lower())
+                # The idle timeout is 15 s; a RST should arrive in milliseconds.
+                self.assertLess(elapsed, 5.0)
+                self.assertFalse(target.exists())
+            finally:
+                sender_socket.close()
+                receiver_socket.close()
+                if thread.is_alive():
+                    receiver_socket.close()
+                    thread.join(timeout=1)
+
+
 if __name__ == "__main__":
     unittest.main()
