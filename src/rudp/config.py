@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import warnings
 from pathlib import Path
 
-from .constants import HEADER_SIZE
+from .constants import HEADER_SIZE, MAX_PAYLOAD
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +74,18 @@ def _validate(config: Config) -> Config:
         raise ValueError("max_payload plus the fixed header exceeds the maximum UDP payload")
     if config.transport.receive_buffer_bytes < config.transport.max_payload:
         raise ValueError("receive buffer must hold at least one payload")
+    # A payload above the path MTU is fragmented by IP, and losing any single
+    # fragment loses the whole datagram - so a large MSS silently multiplies
+    # the effective loss rate. It is legal on a controlled link, so warn rather
+    # than reject.
+    if config.transport.max_payload > MAX_PAYLOAD:
+        warnings.warn(
+            f"max_payload {config.transport.max_payload} exceeds the recommended "
+            f"{MAX_PAYLOAD} bytes; datagrams will be fragmented and any lost "
+            "fragment discards the entire packet",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     if config.transport.window_packets < 1 or config.transport.window_packets > 32:
         raise ValueError("window_packets must be between 1 and 32")
     if not 1 <= config.transport.max_retransmissions <= 1000:
