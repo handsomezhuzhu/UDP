@@ -186,6 +186,12 @@ on_timers(now)             # 重传、RTO 退避、零窗口探测
 
 `Connection` 层只负责握手、关闭和 `_send` 封装（含故障注入），不参与 ARQ 与窗口决策。
 
+## 5.2 socket 的所有权
+
+`Connection` 默认在 `close()` 里关闭 socket，这适合「一个连接一个端口」的客户端。服务端如果复用一个监听 socket 连续服务多个连接，必须调用 `close(close_socket=False)`：否则第一次关闭就把监听 socket 释放掉，后续 `accept()` 会失败，客户端看到的是 `ConnectionResetError`。
+
+这一点在文档里写明之前是隐式行为：接口没有说明谁拥有 socket，出了问题也很难定位。集成测试 `test_listener_reuse.py` 用一个监听 socket 连续服务三个连接来固定这个契约。
+
 ## 6. 核心接口
 
 以下接口是语言无关的实现约定，函数名可以根据语言风格调整。

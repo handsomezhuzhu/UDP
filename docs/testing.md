@@ -72,6 +72,7 @@
 | I-ERR-01 | 本地配置错误 | 发送端建不起传输时发 RST，对端立刻失败而不是等空闲超时 | `test_windowed_transfer.py` |
 | I-DATA-11 | 报文损坏 | 25% 损坏率下握手仍能建立并完成传输，坏包计入 `checksum_errors` 且不交付 | `test_corruption.py` |
 | I-CONN-04 | 重复 SYN-ACK | 已建立后再收到 SYN-ACK 会重发最终 ACK | `test_corruption.py` |
+| I-CONN-05 | 一个监听 socket 服务多连接 | `close(close_socket=False)` 后 socket 仍可用 | `test_listener_reuse.py` |
 | I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
 | I-CLOSE-02 | 同时关闭 | 双端先互认 FIN 再进 `TIME-WAIT`，一个往返内完成 | `test_flow_control.py` |
 | I-CLOSE-03 | TIME-WAIT 内重传 FIN | 关窗前的重复 FIN 会收到新的 ACK | `test_flow_control.py` |
