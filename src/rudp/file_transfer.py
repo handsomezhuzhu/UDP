@@ -490,6 +490,19 @@ class TransferSession:
             cwnd, self.peer_rwnd, self.sender.in_flight_bytes
         )
 
+    def _record_receive_window_sample(self) -> None:
+        """Sample the advertised receive window for the receive direction.
+
+        A pure receiver has no cwnd, so ``cwnd`` is written as zero and the
+        trace is only meaningful for its ``rwnd`` column. Without this the
+        receiver side of every run produced an empty curve, which is exactly
+        the line the flow-control experiment needs to show.
+        """
+
+        if self.receive_metrics is None:
+            return
+        self.receive_metrics.observe_window(0, self._advertised_window(), 0)
+
     def _transmit(self, packet: Packet) -> None:
         self.connection._send(packet)
         if self.send_metrics is not None:
@@ -697,6 +710,7 @@ class TransferSession:
             self.backlog_bytes += len(payload)
         if metrics is not None:
             metrics.observe_rwnd(self._advertised_window())
+        self._record_receive_window_sample()
         return bool(delivered)
 
     # -- timers ----------------------------------------------------------
