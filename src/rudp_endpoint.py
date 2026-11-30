@@ -1,134 +1,192 @@
-"""Command-line file-transfer endpoint for the current stop-and-wait stage."""
+"""Command-line endpoint for the reliable UDP file-transfer project."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
+import json
 from pathlib import Path
-import secrets
 import socket
+import sys
+import time
 
-from rudp.application.records import (
-    ApplicationRecord,
-    RecordKind,
-    decode,
-    encode,
-    make_file_meta,
-    parse_file_meta,
-)
-from rudp.arq.stop_and_wait import StopAndWaitReceiver, StopAndWaitSender
-from rudp.connection import Connection
 from rudp.config import Config, load
-from rudp.constants import MAX_PAYLOAD
+from rudp.connection import Connection
+from rudp.constants import (
+    ARQ_GO_BACK_N,
+    ARQ_SELECTIVE_REPEAT,
+    ARQ_STOP_AND_WAIT,
+    CC_NONE,
+    CC_RENO,
+    CC_TAHOE,
+)
 from rudp.fault_injector import FaultInjector
+from rudp.file_transfer import receive_file, send_file, transfer  # noqa: F401 - re-exported
+from rudp.metrics import TransferMetrics
+from rudp.options import (
+    NegotiatedOptions,
+)
 
 
 def parse_address(value: str) -> tuple[str, int]:
     host, separator, port = value.rpartition(":")
     if not separator or not host:
         raise argparse.ArgumentTypeError("address must be HOST:PORT")
-    return host, int(port)
+    try:
+        parsed_port = int(port)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("port must be an integer") from error
+    if not 0 <= parsed_port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 0 and 65535")
+    return host, parsed_port
 
 
-def send_file(connection: Connection, path: Path, config: Config | None = None) -> None:
-    config = config or Config()
-    sender = StopAndWaitSender(
-        connection,
-        rto=config.timer.initial_rto_ms / 1000,
-        max_retries=config.transport.max_retransmissions,
+def _mode_id(mode: str) -> int:
+    return {
+        "stop": ARQ_STOP_AND_WAIT,
+        "gbn": ARQ_GO_BACK_N,
+        "sr": ARQ_SELECTIVE_REPEAT,
+    }[mode]
+
+
+def _cc_id(cc: str) -> int:
+    return {"none": CC_NONE, "tahoe": CC_TAHOE, "reno": CC_RENO}[cc]
+
+
+def _options(config: Config, mode: str, cc: str) -> NegotiatedOptions:
+    return NegotiatedOptions(
+        max_payload=config.transport.max_payload,
+        receive_buffer_bytes=config.transport.receive_buffer_bytes,
+        arq_mode=_mode_id(mode),
+        cc_mode=_cc_id(cc),
+        sack_bits=32 if mode == "sr" else 0,
+        window_packets=config.transport.window_packets,
     )
-    transfer_id = secrets.randbits(32) or 1
-    data = path.read_bytes()
-    digest = hashlib.sha256(data).digest()
-    sender.send(encode(make_file_meta(transfer_id, path.name, len(data), digest)))
 
-    chunk_size = config.transport.max_payload - 21
-    for offset in range(0, len(data), chunk_size):
-        sender.send(
-            encode(
-                ApplicationRecord(
-                    RecordKind.FILE_CHUNK,
-                    transfer_id,
-                    offset,
-                    len(data),
-                    data[offset : offset + chunk_size],
-                )
-            )
-        )
-    sender.send(
-        encode(ApplicationRecord(RecordKind.FILE_END, transfer_id, len(data), len(data), digest))
+
+def _write_summary(path: Path | None, payload: dict) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Reliable file transfer over real UDP sockets."
     )
-
-
-def receive_file(connection: Connection, output: Path, config: Config | None = None) -> None:
-    config = config or Config()
-    receiver = StopAndWaitReceiver(connection)
-    file_data = bytearray()
-    expected_digest: bytes | None = None
-    expected_size: int | None = None
-    transfer_id: int | None = None
-
-    while True:
-        payload = receiver.receive_once(timeout=30.0)
-        if payload is None:
-            raise TimeoutError("timed out while receiving file")
-        record = decode(payload)
-        if transfer_id is None:
-            transfer_id = record.transfer_id
-        if record.transfer_id != transfer_id:
-            raise ValueError("received more than one transfer")
-        if record.kind is RecordKind.FILE_META:
-            _, expected_digest = parse_file_meta(record)
-            expected_size = record.total_size
-        elif record.kind is RecordKind.FILE_CHUNK:
-            if record.offset != len(file_data):
-                raise ValueError("file chunks arrived out of order")
-            file_data.extend(record.body)
-        elif record.kind is RecordKind.FILE_END:
-            if expected_size != len(file_data) or expected_digest != record.body:
-                raise ValueError("file metadata or digest mismatch")
-            if hashlib.sha256(file_data).digest() != expected_digest:
-                raise ValueError("received file SHA-256 mismatch")
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_bytes(file_data)
-            return
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
     parser.add_argument("--role", choices=("A", "B"), required=True)
     parser.add_argument("--bind", type=parse_address, required=True)
     parser.add_argument("--peer", type=parse_address)
-    parser.add_argument("--input", type=Path)
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--input", type=Path, help="file to send after the handshake")
+    parser.add_argument("--output", type=Path, help="file to write after a transfer")
     parser.add_argument("--mode", choices=("stop", "gbn", "sr"), default="stop")
-    parser.add_argument("--cc", choices=("none", "tahoe", "reno"), default="none")
+    parser.add_argument("--cc", choices=("none", "tahoe", "reno"), default=None)
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--log", type=Path)
-    args = parser.parse_args()
+    parser.add_argument("--log", type=Path, help="write a JSON run summary here")
+    parser.add_argument(
+        "--close-timeout",
+        type=float,
+        default=0.2,
+        help="per-FIN timeout in seconds (default: 0.2)",
+    )
+    parser.add_argument("--quiet", action="store_true")
+    args = parser.parse_args(argv)
 
-    if args.mode != "stop":
-        parser.error("gbn and sr endpoints are not wired to the socket yet")
-    config = load(args.config)
+    if args.role == "A" and args.peer is None:
+        parser.error("role A requires --peer")
+    if args.role == "A" and args.input is None and args.output is None:
+        parser.error("role A requires --input and/or --output")
+    if args.role == "B" and args.input is None and args.output is None:
+        parser.error("role B requires --input and/or --output")
+    if args.input is not None and not args.input.is_file():
+        parser.error(f"input file does not exist: {args.input}")
+    if args.output is not None and args.output.exists() and args.output.is_dir():
+        parser.error("--output must be a file path, not a directory")
+
+    try:
+        config = load(args.config)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        parser.error(f"could not load config: {error}")
+    cc = args.cc or config.congestion.algorithm
+    options = _options(config, args.mode, cc)
+    summaries: list[dict] = []
+    started_at = time.monotonic()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(args.bind)
-    injector = FaultInjector(config.fault_injection)
-    connection = Connection(sock, fault_injector=injector)
     try:
-        if args.role == "A":
-            if args.peer is None or args.input is None:
-                parser.error("role A requires --peer and --input")
-            connection.connect(args.peer)
-            send_file(connection, args.input, config)
-        else:
-            if args.output is None:
-                parser.error("role B requires --output")
-            connection.accept()
-            receive_file(connection, args.output, config)
+        sock.bind(args.bind)
+        injector = FaultInjector(config.fault_injection)
+        connection = Connection(sock, fault_injector=injector)
+        try:
+            if args.role == "A":
+                assert args.peer is not None
+                connection.connect(args.peer, options=options)
+            else:
+                connection.accept(options=options)
+
+            # A single transfer session handles both directions at once, so
+            # passing --input and --output on both sides performs a
+            # simultaneous bidirectional transfer over one UDP connection.
+            send_metrics = (
+                TransferMetrics(role=args.role, mode=args.mode, cc=cc)
+                if args.input is not None
+                else None
+            )
+            receive_metrics = (
+                TransferMetrics(role=args.role, mode=args.mode, cc=cc)
+                if args.output is not None
+                else None
+            )
+            finished_send, finished_receive = transfer(
+                connection,
+                config,
+                args.mode,
+                cc,
+                send_path=args.input,
+                receive_path=args.output,
+                send_metrics=send_metrics,
+                receive_metrics=receive_metrics,
+            )
+            for metrics in (finished_send, finished_receive):
+                if metrics is not None:
+                    summaries.append(metrics.summary())
+        finally:
+            try:
+                connection.close(timeout=args.close_timeout, retries=3)
+            except OSError:
+                sock.close()
+
+        result = {
+            "ok": True,
+            "role": args.role,
+            "mode": args.mode,
+            "cc": cc,
+            "duration_ms": round((time.monotonic() - started_at) * 1000.0, 3),
+            "transfers": summaries,
+        }
+        _write_summary(args.log, result)
+        if not args.quiet:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as error:  # noqa: BLE001 - CLI must report a stable exit code
+        result = {
+            "ok": False,
+            "role": args.role,
+            "mode": args.mode,
+            "cc": cc,
+            "error": f"{type(error).__name__}: {error}",
+            "transfers": summaries,
+        }
+        _write_summary(args.log, result)
+        if not args.quiet:
+            print(json.dumps(result, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
     finally:
-        connection.close()
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
