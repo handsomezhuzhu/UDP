@@ -323,7 +323,15 @@ class TransferSession:
         self.consumer_delay = consumer_delay_ms / 1000.0
         self.backlog: deque[tuple[float, bytes]] = deque()
         self.last_advertised_window: int | None = None
-        self.window_update_threshold = max(1, 2 * self.payload_limit)
+        # Two MSS is the classic sizing rule, but it must stay reachable: a
+        # receive buffer smaller than two segments can never grow its window
+        # by that much, so the update would never fire and the sender would
+        # wait for the one-second probe - or, if the window also blocks the
+        # last record, deadlock until the idle timeout. Cap the threshold at
+        # half the buffer so any meaningful reopening is reported.
+        self.window_update_threshold = max(
+            1, min(2 * self.payload_limit, self.capacity // 2)
+        )
         # Counts segments accepted while the advertised window was already
         # zero. A conforming sender never does this; recording it turns a
         # silent accounting drift into something the run summary can show.
@@ -626,7 +634,15 @@ class TransferSession:
             return
         if window <= previous:
             return
-        if previous == 0 or window - previous >= self.window_update_threshold:
+        # Also report the moment the window can hold one full segment again:
+        # a sender blocked on a record that did not fit cannot otherwise tell
+        # that the space came back (its probe only covers a zero window).
+        crossed_segment = previous < self.payload_limit <= window
+        if (
+            previous == 0
+            or crossed_segment
+            or window - previous >= self.window_update_threshold
+        ):
             self.ack_pending = True
         self.last_advertised_window = window
 
@@ -635,7 +651,7 @@ class TransferSession:
         deadline = self.sender.next_deadline(self.rtt.rto)
         if deadline is not None:
             deadlines.append(deadline)
-        if self.peer_rwnd == 0 and self._has_more_to_send():
+        if self._send_blocked_by_window() and self._has_more_to_send():
             deadlines.append(self.last_probe + 1.0)
         if self.backlog:
             deadlines.append(self.backlog[0][0] + self.consumer_delay)
@@ -739,6 +755,21 @@ class TransferSession:
             return
         if self.ack_deadline is None:
             self.ack_deadline = now + self.ack_delay
+
+    def _send_blocked_by_window(self) -> bool:
+        """Return whether the peer window is what is holding the sender back.
+
+        ``peer_rwnd == 0`` is the textbook case, but a window that is merely
+        *smaller than the next queued record* blocks exactly the same way and
+        used to have no recovery path at all: the probe timer never armed, the
+        record could never be sent, and the transfer died on the idle timeout.
+        """
+
+        if self.peer_rwnd <= 0:
+            return True
+        if not self.sender.pending:
+            return False
+        return len(self.sender.pending[0]) > self.peer_rwnd
 
     def _has_more_to_send(self) -> bool:
         """Return whether the send direction still has work of any kind.
@@ -1023,7 +1054,7 @@ class TransferSession:
 
     def _on_timers(self, now: float) -> None:
         if (
-            self.peer_rwnd == 0
+            self._send_blocked_by_window()
             and self._has_more_to_send()
             and now - self.last_probe >= 1.0
         ):
