@@ -7,6 +7,7 @@ import json
 import warnings
 from pathlib import Path
 
+from .application.records import RECORD_HEADER_SIZE
 from .constants import HEADER_SIZE, MAX_PAYLOAD
 
 
@@ -68,8 +69,15 @@ def _section(data: dict, name: str) -> dict:
 
 
 def _validate(config: Config) -> Config:
-    if config.transport.max_payload < 1:
-        raise ValueError("max_payload must be positive")
+    # Every DATA payload must hold one whole application record header plus at
+    # least one byte of body, otherwise nothing at all can be transmitted and
+    # the failure would only surface after a successful handshake.
+    minimum = RECORD_HEADER_SIZE + 1
+    if config.transport.max_payload < minimum:
+        raise ValueError(
+            f"max_payload must be at least {minimum} "
+            f"(application record header {RECORD_HEADER_SIZE} + 1 data byte)"
+        )
     if config.transport.max_payload + HEADER_SIZE > 65507:
         raise ValueError("max_payload plus the fixed header exceeds the maximum UDP payload")
     if config.transport.receive_buffer_bytes < config.transport.max_payload:
