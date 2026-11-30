@@ -60,6 +60,7 @@ class TransferMetrics:
     out_of_order: int = 0
     checksum_errors: int = 0
     unknown_packets: int = 0
+    window_violations: int = 0
     retransmissions: int = 0
     fast_retransmits: int = 0
     timeouts: int = 0
@@ -163,6 +164,7 @@ class TransferMetrics:
             "out_of_order": self.out_of_order,
             "checksum_errors": self.checksum_errors,
             "unknown_packets": self.unknown_packets,
+            "window_violations": self.window_violations,
             "rwnd_min": self.rwnd_min,
             "rwnd_max": self.rwnd_max,
             "cwnd_min": self.cwnd_min,

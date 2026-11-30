@@ -40,6 +40,7 @@ from .congestion_control import CongestionAlgorithm, CongestionController
 from .config import Config
 from .connection import Connection
 from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST
+from .flow_control import ReceiveWindow
 from .metrics import TransferMetrics, _now
 from .packet import Packet, PacketError, decode
 from .rto import RttEstimator
@@ -222,7 +223,12 @@ class TransferSession:
             min_rto=config.timer.min_rto_ms / 1000.0,
             max_rto=config.timer.max_rto_ms / 1000.0,
         )
-        self.capacity = config.transport.receive_buffer_bytes
+        # Single source of truth for receive-buffer occupancy: delivered
+        # but unconsumed records plus selectively-buffered out-of-order
+        # segments. TransferSession used to duplicate this arithmetic,
+        # which is how the two could disagree about the advertised window.
+        self.receive_window = ReceiveWindow(config.transport.receive_buffer_bytes)
+        self.capacity = self.receive_window.capacity_bytes
         self.peer_rwnd = (
             connection.options.receive_buffer_bytes
             if connection.options is not None
@@ -245,9 +251,12 @@ class TransferSession:
         # window path and the window-update ACK observable in the lab.
         self.consumer_delay = consumer_delay_ms / 1000.0
         self.backlog: deque[tuple[float, bytes]] = deque()
-        self.backlog_bytes = 0
         self.last_advertised_window: int | None = None
         self.window_update_threshold = max(1, 2 * self.payload_limit)
+        # Counts segments accepted while the advertised window was already
+        # zero. A conforming sender never does this; recording it turns a
+        # silent accounting drift into something the run summary can show.
+        self.window_violations = 0
         # Delayed ACK (algorithm 6.1): hold the ACK for ack_delay_ms at most,
         # and never for more than two in-order segments. Zero means every
         # accepted segment is acknowledged immediately, which is the V1 rule.
@@ -425,13 +434,25 @@ class TransferSession:
         return self._send_done() and self._receive_done()
 
     def _buffered_bytes(self) -> int:
-        buffered = self.backlog_bytes
-        if isinstance(self.receiver, SelectiveRepeatReceiver):
-            buffered += self.receiver.buffered_bytes
-        return buffered
+        return self.receive_window.buffered_bytes
 
     def _advertised_window(self) -> int:
-        return max(0, self.capacity - self._buffered_bytes())
+        return self.receive_window.advertised_window
+
+    def _reserve_receive(self, byte_count: int) -> None:
+        """Account for accepted data and flag a sender that overshoots rwnd."""
+
+        if not self.receive_window.reserve(byte_count):
+            self.window_violations += 1
+            self.receive_window.force_reserve(byte_count)
+
+    def _release_receive(self, byte_count: int) -> None:
+        self.receive_window.consume(byte_count)
+
+    def _sr_buffered_bytes(self) -> int:
+        if isinstance(self.receiver, SelectiveRepeatReceiver):
+            return self.receiver.buffered_bytes
+        return 0
 
     def _drain_backlog(self, now: float, force: bool = False) -> None:
         """Hand held records to the assembler once the consumer "wakes up".
@@ -447,7 +468,7 @@ class TransferSession:
             force or now - self.backlog[0][0] >= self.consumer_delay
         ):
             _, payload = self.backlog.popleft()
-            self.backlog_bytes -= len(payload)
+            self._release_receive(len(payload))
             if self.inbound is not None:
                 self.inbound.feed(payload)
         self._maybe_send_window_update()
@@ -758,6 +779,7 @@ class TransferSession:
     def _on_data(self, packet: Packet) -> bool:
         assert self.inbound is not None
         expected_before = self.connection.receive_next
+        buffered_before = self._sr_buffered_bytes()
         delivered: list[bytes] = []
         if self.mode == "sr":
             assert isinstance(self.receiver, SelectiveRepeatReceiver)
@@ -768,6 +790,14 @@ class TransferSession:
             if payload is not None:
                 delivered = [payload]
         self.connection.receive_next = self.receiver.receive_next
+
+        # Out-of-order data occupies receive buffer even though the application
+        # has not seen it yet, so it must shrink the advertised window too.
+        buffered_after = self._sr_buffered_bytes()
+        if buffered_after > buffered_before:
+            self._reserve_receive(buffered_after - buffered_before)
+        elif buffered_after < buffered_before:
+            self._release_receive(buffered_before - buffered_after)
 
         metrics = self.receive_metrics
         if metrics is not None:
@@ -790,7 +820,7 @@ class TransferSession:
         received_at = time.monotonic()
         for payload in delivered:
             self.backlog.append((received_at, payload))
-            self.backlog_bytes += len(payload)
+            self._reserve_receive(len(payload))
         if metrics is not None:
             metrics.observe_rwnd(self._advertised_window())
         self._record_receive_window_sample()
@@ -840,9 +870,11 @@ class TransferSession:
     def _finalize(self) -> None:
         if self.send_metrics is not None and self.outbound is not None:
             self.send_metrics.retransmissions = self.sender.retransmissions
+            self.send_metrics.window_violations = self.window_violations
             self.send_metrics.bytes_delivered = self.outbound.total_size
             self.send_metrics.finish()
         if self.receive_metrics is not None and self.inbound is not None:
+            self.receive_metrics.window_violations = self.window_violations
             self.receive_metrics.bytes_delivered = self.inbound.expected_size or 0
             self.receive_metrics.finish()
 
