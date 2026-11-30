@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+from .constants import HEADER_SIZE
+
 
 @dataclass(frozen=True, slots=True)
 class TransportConfig:
@@ -23,6 +25,7 @@ class TimerConfig:
     max_rto_ms: int = 3000
     ack_delay_ms: int = 0
     time_wait_ms: int = 6000
+    linger_ms: int = 1500
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,19 +65,37 @@ def _section(data: dict, name: str) -> dict:
 def _validate(config: Config) -> Config:
     if config.transport.max_payload < 1:
         raise ValueError("max_payload must be positive")
+    if config.transport.max_payload + HEADER_SIZE > 65507:
+        raise ValueError("max_payload plus the fixed header exceeds the maximum UDP payload")
     if config.transport.receive_buffer_bytes < config.transport.max_payload:
         raise ValueError("receive buffer must hold at least one payload")
     if config.transport.window_packets < 1 or config.transport.window_packets > 32:
         raise ValueError("window_packets must be between 1 and 32")
+    if not 1 <= config.transport.max_retransmissions <= 1000:
+        raise ValueError("max_retransmissions must be between 1 and 1000")
+    if config.transport.idle_timeout_ms <= 0:
+        raise ValueError("idle_timeout_ms must be positive")
     if not (
-        config.timer.min_rto_ms
+        0 < config.timer.min_rto_ms
         <= config.timer.initial_rto_ms
         <= config.timer.max_rto_ms
     ):
-        raise ValueError("RTO values must be min <= initial <= max")
+        raise ValueError("RTO values must satisfy 0 < min <= initial <= max")
+    if config.timer.ack_delay_ms < 0:
+        raise ValueError("ack_delay_ms cannot be negative")
+    if config.timer.time_wait_ms < 0:
+        raise ValueError("time_wait_ms cannot be negative")
+    if not 0 <= config.timer.linger_ms <= 60000:
+        raise ValueError("linger_ms must be between 0 and 60000")
+    if config.congestion.initial_cwnd_packets < 1:
+        raise ValueError("initial_cwnd_packets must be positive")
+    if config.congestion.initial_ssthresh_packets < 2:
+        raise ValueError("initial_ssthresh_packets must be at least 2")
     valid_algorithms = {"none", "tahoe", "reno"}
     if config.congestion.algorithm not in valid_algorithms:
         raise ValueError("congestion algorithm must be none, tahoe or reno")
+    if config.fault_injection.delay_ms < 0:
+        raise ValueError("fault-injection delay_ms cannot be negative")
     rates = (
         config.fault_injection.drop_rate,
         config.fault_injection.ack_drop_rate,
@@ -90,7 +111,9 @@ def _validate(config: Config) -> Config:
 def load(path: Path | None) -> Config:
     if path is None:
         return Config()
-    data = json.loads(path.read_text(encoding="utf-8"))
+    # ``utf-8-sig`` accepts both plain UTF-8 and the BOM that Windows editors
+    # frequently add, without requiring callers to rewrite their config files.
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
         raise ValueError("configuration root must be an object")
     transport = _section(data, "transport")

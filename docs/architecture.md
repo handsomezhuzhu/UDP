@@ -44,17 +44,18 @@
 
 | 模块 | 主要职责 | 不负责的内容 |
 | --- | --- | --- |
-| `endpoint` | 读取配置、创建 socket、启动和关闭连接 | 不解析 ACK 细节 |
-| `wire` | 按协议规范编码和解码头部、Payload、CRC32 | 不推进发送窗口 |
+| `endpoint`（`rudp_endpoint.py`） | 解析命令行、加载配置、创建 socket、握手、调用传输引擎 | 不解析 ACK 细节 |
+| `wire`（`packet.py`、`checksum.py`） | 按协议规范编码和解码头部、Payload、CRC32 | 不推进发送窗口 |
+| `options` | 握手 TLV 选项编解码与协商 | 不做连接状态迁移 |
 | `connection` | 维护连接状态、握手、关闭、连接超时 | 不实现具体 ARQ |
 | `arq` | 停等、GBN、SR 的发送和接收逻辑 | 不决定 `cwnd` |
-| `ack` | 生成累计 ACK、SACK 位图、ACK 触发策略 | 不直接重传数据 |
-| `flow_control` | 计算 `rwnd` 和零窗口探测 | 不判断网络拥塞 |
+| `flow_control` | 计算 `rwnd` 和零窗口探测状态 | 不判断网络拥塞 |
 | `congestion_control` | 维护 `cwnd`、`ssthresh` 和拥塞状态 | 不维护接收缓存 |
-| `timer` | 管理 SYN、DATA、FIN、窗口探测和空闲定时器 | 不修改 ARQ 缓存 |
-| `application` | 文件切片、文件重组、控制消息和哈希校验 | 不直接调用 UDP |
+| `rto` | SRTT/RTTVAR 平滑、Karn 算法、指数退避 | 不决定重传哪些报文 |
+| `application`（`records.py`） | 文件切片、文件重组、哈希校验 | 不直接调用 UDP |
+| `file_transfer` | 双工事件循环：驱动发送窗口、接收交付、ACK、定时器与探测 | 不定义报文格式 |
 | `fault_injector` | 按配置丢包、延迟、重复、乱序、损坏 | 不参与正常协议状态 |
-| `metrics` | 记录事件、计数、时间和窗口变化 | 不决定发送动作 |
+| `metrics` | 记录计数、吞吐量、RTT 和窗口变化 | 不决定发送动作 |
 
 ## 4. 连接对象
 
@@ -163,6 +164,28 @@ while connection.is_running():
 
 同一轮中应先处理接收到的 ACK，再决定发送新数据，避免 ACK 已经释放窗口但发送循环仍使用旧窗口。
 
+### 5.1 实际实现
+
+`src/rudp/file_transfer.py` 的 `TransferSession.run()` 就是上述循环的落地版本，每个 tick 依次执行：
+
+```text
+flush_new_data(now)        # 从文件取记录、按 min(rwnd, cwnd) 填充发送窗口
+flush_ack_if_needed()      # 有 DATA/FIN/PROBE 到达时立即回 ACK（可捎带在 DATA 上）
+finished?                  # 双向都完成则 linger 后返回
+receive(next_wait(now))    # 阻塞至下一事件或最近定时器
+on_packet(packet, now)     # ACK / DATA / FIN / PROBE / RST 分派
+on_timers(now)             # 重传、RTO 退避、零窗口探测
+```
+
+关键点：
+
+1. 一个循环同时驱动收发两个方向，因此双向同时传输不需要两个 socket 或两个线程。
+2. `next_wait()` 取「发送定时器、探测定时器、默认 200 ms」的最小值，保证不会永久阻塞。
+3. 收到报文后先处理 ACK（释放发送窗口），再处理 DATA（推进接收窗口），最后统一回 ACK。
+4. 文件交付后进入 `linger` 阶段，继续应答对端重传并等待 FIN，防止最后一个 ACK 丢失造成假失败。
+
+`Connection` 层只负责握手、关闭和 `_send` 封装（含故障注入），不参与 ARQ 与窗口决策。
+
 ## 6. 核心接口
 
 以下接口是语言无关的实现约定，函数名可以根据语言风格调整。
@@ -180,24 +203,24 @@ compute_checksum(header_without_checksum, payload) -> uint32
 ### 6.2 ARQ
 
 ```text
-on_application_record(record) -> list[Packet]
-on_data_packet(packet, now) -> AckAction
-on_ack_packet(packet, now) -> list[Packet]
-on_timeout(sequence_number, now) -> list[Packet]
-next_sendable_packets(budget_bytes) -> list[Packet]
+queue(data: bytes) -> None
+poll_new_packets(now, ack_number, receive_window, sack_bitmap, max_bytes) -> list[Packet]
+on_ack(ack_number, sack_bitmap, now) -> list[Segment]
+fast_retransmit(now) -> list[Packet]
+timeout_packets(now, rto) -> list[Packet]
+next_deadline(rto) -> float | None
 ```
 
-ARQ 返回发送动作和状态变化，由连接层统一调用 socket。ARQ 不直接操作 UDP socket。
+ARQ 返回发送动作和状态变化，由传输引擎统一调用 socket。ARQ 不直接操作 UDP socket。`max_bytes` 为 `None` 时只受报文窗口限制（单元测试用），传输引擎总是传入 `min(rwnd, cwnd) - bytes_in_flight`。
 
 ### 6.3 拥塞控制
 
 ```text
-on_new_ack(acked_bytes, now)
-on_duplicate_ack()
+on_new_ack(acked_bytes)
+on_duplicate_ack() -> bool
 on_fast_retransmit()
 on_timeout()
-available_window(peer_rwnd, bytes_in_flight) -> int
-snapshot() -> CongestionSnapshot
+send_budget(peer_rwnd, bytes_in_flight) -> int
 ```
 
 `on_new_ack` 只在确认推动了累计 ACK 或首次确认了新的 SACK 数据时调用。重复 ACK 不能重复增加 `cwnd`。
@@ -205,13 +228,13 @@ snapshot() -> CongestionSnapshot
 ### 6.4 应用层
 
 ```text
-send_control(command) -> TransferResult
-send_file(path) -> TransferId
-on_record(record) -> None
+transfer(connection, config, mode, cc, send_path=..., receive_path=...) -> (send_metrics, receive_metrics)
+send_file(connection, path, config, mode, cc) -> TransferMetrics
+receive_file(connection, output, config, mode, cc) -> TransferMetrics
 close_input() -> None
 ```
 
-应用层只能通过队列或这些接口提交数据，不能直接构造可靠传输层头部。
+`send_path` 与 `receive_path` 可以同时给出，表示双向同时传输；应用层只能通过这些接口提交数据，不能直接构造可靠传输层头部。
 
 ## 7. 发送路径
 
@@ -242,51 +265,49 @@ ACK 处理和 DATA 处理必须允许同一个报文同时推进两个方向的�
 
 ## 9. 日志与统计
 
-每条事件日志至少包含：
+v0.2.0 的实现采用「运行时计数 + 结束时一次性输出 JSON 摘要」的方式，而不是逐包写日志。原因有两个：逐包写盘会显著改变吞吐量，使实验结果不可比；JSON 摘要已经包含报告所需的全部指标。
+
+每次传输的摘要字段见 `src/rudp/metrics.py`：
 
 ```text
-timestamp, role, connection_id, direction, event, seq, ack,
-payload_bytes, rwnd, cwnd, rto, retransmission_count, reason
+role, mode, cc, duration_ms, bytes_total, bytes_delivered, goodput_bytes_per_s,
+bytes_sent, bytes_received, data_packets_sent, data_packets_received,
+ack_packets_sent, ack_packets_received, retransmissions, fast_retransmits,
+timeouts, duplicate_data, out_of_order, checksum_errors, unknown_packets,
+rwnd_min, rwnd_max, cwnd_min, cwnd_max,
+rtt_avg_ms, rtt_min_ms, rtt_max_ms, rtt_samples
 ```
 
-日志级别建议分为：
+`--log` 输出 `{ok, role, mode, cc, duration_ms, transfers[]}`；`scripts/run_scenario.py` 再补充运行上下文（种子、哈希、返回码、stderr）。
 
-- `ERROR`：连接失败、协议状态错误、文件校验失败。
-- `WARN`：丢弃异常包、重复包、重传和窗口为零。
-- `INFO`：握手、关闭、文件开始和完成。
-- `DEBUG`：每个数据包、ACK、窗口和定时器事件。
+如需逐包调试，可在开发时临时在 `TransferSession._on_packet()` 与 `_transmit()` 中加打印；生产路径不应默认开启，避免日志 I/O 改变吞吐量。大文件测试不能输出 Payload。
 
-默认运行使用 `INFO`，实验需要 `DEBUG` 或结构化 CSV。大文件测试不能默认输出 Payload，避免日志影响吞吐量。
-
-## 10. 建议目录结构
+## 10. 当前目录结构（v0.2.0）
 
 ```text
 src/
-├─ common/
-│  ├─ constants
-│  ├─ checksum
-│  ├─ sequence
-│  └─ clock
-├─ wire/
-│  ├─ packet
-│  └─ codec
-├─ transport/
-│  ├─ connection
-│  ├─ ack_manager
-│  ├─ timer_manager
-│  ├─ flow_control
-│  └─ congestion_control
-├─ arq/
-│  ├─ base
-│  ├─ stop_and_wait
-│  ├─ go_back_n
-│  └─ selective_repeat
-├─ application/
-│  ├─ record
-│  ├─ file_transfer
-│  └─ control
-├─ fault_injector/
-└─ cli/
+├─ rudp_endpoint.py        命令行入口，A/B 共用
+└─ rudp/
+   ├─ constants.py         报文常量与 flags
+   ├─ sequence.py          模 2^32 序号运算
+   ├─ checksum.py          CRC32
+   ├─ packet.py            报头编解码与校验
+   ├─ options.py           握手 TLV
+   ├─ rto.py               RTT/RTO 估计
+   ├─ connection.py        连接状态机与收发封装
+   ├─ flow_control.py      接收窗口记账
+   ├─ congestion_control.py Tahoe / Reno
+   ├─ metrics.py           传输指标
+   ├─ fault_injector.py    确定性故障注入
+   ├─ file_transfer.py     双工传输引擎
+   ├─ arq/
+   │  ├─ stop_and_wait.py
+   │  ├─ go_back_n.py
+   │  └─ selective_repeat.py
+   └─ application/
+      └─ records.py
 ```
 
-`arq` 模块不能直接依赖 `application` 的文件对象；`application` 只提交字节记录。这样在测试中可以用固定字节流替代文件系统，单独验证 ARQ。
+`architecture.md` 早期草案中的 `clock.py`、`timers.py`、`ack.py`、`cli/` 没有单独成文件：定时器逻辑由各 ARQ 的 `next_deadline()` 与 `file_transfer` 的事件循环承担，ACK 生成集中在 `file_transfer._send_ack()`，命令行集中在 `rudp_endpoint.py`。这样减少了跨模块的状态所有权，代价是 `file_transfer.py` 承担了较多编排职责。
+
+`arq` 模块不依赖 `application` 的文件对象；`application` 只提交字节记录。测试中可以用固定字节流替代文件系统，单独验证 ARQ。

@@ -4,9 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rudp-course-project"
-version = "0.1.0"
+version = "0.2.0"
 description = "A reliable bidirectional transport protocol built on UDP for a computer networks course project"
+readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["udp", "reliable-transport", "selective-repeat", "go-back-n", "congestion-control"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: System :: Networking",
+  "Intended Audience :: Education",
+]
+
+[project.scripts]
+rudp-endpoint = "rudp_endpoint:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

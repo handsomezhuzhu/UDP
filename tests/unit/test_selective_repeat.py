@@ -38,6 +38,28 @@ class SelectiveRepeatTests(unittest.TestCase):
         self.assertEqual([packet.sequence_number for packet in packets], [10, 12])
         self.assertEqual(sender.retransmissions, 2)
 
+    def test_receiver_tracks_buffered_bytes(self) -> None:
+        receiver = SelectiveRepeatReceiver(initial_sequence=10, window_packets=4)
+        packet_11 = Packet(FLAG_DATA, 1, 11, 0, payload=b"xx")
+
+        self.assertEqual(receiver.receive(packet_11), [])
+        self.assertEqual(receiver.buffered_bytes, 2)
+        self.assertEqual(receiver.receive(packet_11), [])
+        self.assertEqual(receiver.buffered_bytes, 2)
+        self.assertEqual(receiver.receive(Packet(FLAG_DATA, 1, 10, 0, payload=b"a")), [b"a", b"xx"])
+        self.assertEqual(receiver.buffered_bytes, 0)
+
+    def test_fast_retransmit_uses_the_earliest_gap(self) -> None:
+        sender = SelectiveRepeatSender(connection_id=1, initial_sequence=10, window_packets=4, max_payload=1)
+        sender.queue(b"abcd")
+        sender.poll_new_packets(now=1.0)
+        sender.on_ack(10, sack_bitmap=(1 << 0) | (1 << 1), now=1.1)
+
+        packets = sender.fast_retransmit(now=1.2)
+
+        self.assertEqual([packet.sequence_number for packet in packets], [10])
+        self.assertEqual(sender.retransmissions, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

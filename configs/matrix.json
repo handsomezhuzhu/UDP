@@ -1,8 +1,14 @@
 {
   "scenarios": [
-    {"name": "no-loss", "config": "configs/no_loss.json", "mode": "stop", "cc": "none"},
-    {"name": "loss-1pct", "config": "configs/loss-1pct.json", "mode": "stop", "cc": "none"},
-    {"name": "loss-5pct", "config": "configs/loss-5pct.json", "mode": "stop", "cc": "none"}
+    {"name": "T0-ideal", "config": "configs/no_loss.json", "mode": "sr", "cc": "reno", "size": 262144},
+    {"name": "T0-ideal-stop", "config": "configs/no_loss.json", "mode": "stop", "cc": "none", "size": 65536},
+    {"name": "T1-loss-1pct-gbn", "config": "configs/loss-1pct.json", "mode": "gbn", "cc": "reno", "size": 262144},
+    {"name": "T1-loss-1pct-sr", "config": "configs/loss-1pct.json", "mode": "sr", "cc": "reno", "size": 262144},
+    {"name": "T2-loss-5pct-gbn", "config": "configs/loss-5pct.json", "mode": "gbn", "cc": "tahoe", "size": 262144},
+    {"name": "T2-loss-5pct-sr", "config": "configs/loss-5pct.json", "mode": "sr", "cc": "reno", "size": 262144},
+    {"name": "T4-reorder-sr", "config": "configs/reorder-10pct.json", "mode": "sr", "cc": "reno", "size": 262144},
+    {"name": "T3-high-delay", "config": "configs/high-delay.json", "mode": "sr", "cc": "reno", "size": 131072},
+    {"name": "T8-duplex", "config": "configs/loss-1pct.json", "mode": "sr", "cc": "reno", "size": 131072, "duplex": true}
   ],
   "repetitions": 3
 }

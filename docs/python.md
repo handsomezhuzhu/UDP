@@ -35,10 +35,9 @@ src/
 │  ├─ sequence.py
 │  ├─ checksum.py
 │  ├─ packet.py
-│  ├─ clock.py
-│  ├─ timers.py
+│  ├─ options.py
+│  ├─ rto.py
 │  ├─ connection.py
-│  ├─ ack.py
 │  ├─ flow_control.py
 │  ├─ congestion_control.py
 │  ├─ arq/
@@ -46,21 +45,23 @@ src/
 │  │  ├─ go_back_n.py
 │  │  └─ selective_repeat.py
 │  ├─ application/
-│  │  ├─ records.py
-│  │  └─ file_transfer.py
+│  │  └─ records.py
 │  ├─ fault_injector.py
-│  └─ metrics.py
+│  ├─ metrics.py
+│  └─ file_transfer.py
 └─ rudp_endpoint.py
 tests/
 ├─ unit/
-├─ integration/
-└─ scenarios/
+└─ integration/
 scripts/
-├─ run_endpoint.py
+├─ audit_docs.py
+├─ benchmark_wire.py
 ├─ run_scenario.py
 ├─ run_matrix.py
 └─ summarize_results.py
 ```
+
+`file_transfer.py` 是双工事件循环，`metrics.py` 存放传输指标，`options.py` 存放握手 TLV，`rto.py` 存放 RTT/RTO 估计。这些模块在 V0.1 的目录草案中尚未出现，属于 V0.2 的落地结构。
 
 ## 3. Python 报文编码
 
@@ -103,19 +104,28 @@ while connection.running:
 
 ## 5. Python 运行命令
 
+B 端：
+
 ```powershell
 $env:PYTHONPATH = "src"
-python -m rudp_endpoint --role B --bind 0.0.0.0:9002 --output results/received.bin --mode stop --cc none --config configs/no_loss.json --log results/raw/b.log
+python -m rudp_endpoint --role B --bind 0.0.0.0:9002 --output results/received.bin --mode sr --cc reno --config configs/no_loss.json --log results/raw/b.json
 ```
 
 A 端：
 
 ```powershell
 $env:PYTHONPATH = "src"
-python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 192.168.56.12:9002 --input testdata/sample.bin --mode stop --cc none --config configs/loss-1pct.json --log results/raw/a.log
+python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 192.168.56.12:9002 --input testdata/sample.bin --mode sr --cc reno --config configs/loss-1pct.json --log results/raw/a.json
 ```
 
-A、B 使用同一程序入口，通过 `--role` 区分运行点。提交时在运行说明中分别给出 A、B 命令。
+双向同时传输时，两端都同时提供 `--input` 和 `--output`：
+
+```powershell
+python -m rudp_endpoint --role B --bind 0.0.0.0:9002 --input b_to_a.bin --output a_to_b.bin --mode sr --cc reno
+python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 192.168.56.12:9002 --input a_to_b.bin --output b_to_a.bin --mode sr --cc reno
+```
+
+A、B 使用同一程序入口，通过 `--role` 区分运行点。提交时在运行说明中分别给出 A、B 命令。`--mode` 在两端必须一致，否则握手会回 RST 并失败。
 
 ## 6. Python 测试和 Benchmark
 
@@ -123,12 +133,14 @@ A、B 使用同一程序入口，通过 `--role` 区分运行点。提交时在�
 $env:PYTHONPATH = "src"
 python -m unittest discover -s tests/unit -v
 python -m unittest discover -s tests/integration -v
-python scripts/run_scenario.py --scenario configs/loss-5pct.json
-python scripts/run_matrix.py --matrix configs/matrix.json
+python scripts/run_scenario.py --scenario T2-loss-5pct --config configs/loss-5pct.json --mode sr --cc reno --size 262144 --repeats 3 --out results/raw
+python scripts/run_matrix.py --matrix configs/matrix.json --out results/raw
 python scripts/summarize_results.py --input results/raw --output results/tables/summary.csv
+python scripts/audit_docs.py
+python scripts/benchmark_wire.py --rounds 100000
 ```
 
-Python 没有 Go `testing.B` 这样的内置 Benchmark API。建议使用 `time.perf_counter_ns()` 测量报文编码、解码、CRC32、ACK 位图和接收缓存操作，并使用真实 UDP 端到端测试测量文件完成时间、有效吞吐量、重传次数、RTT、`cwnd` 和 `rwnd`。
+Python 没有 Go `testing.B` 这样的内置 Benchmark API。建议使用 `time.perf_counter_ns()` 测量报文编码、解码、CRC32、ACK 位图和接收缓存操作，并使用真实 UDP 端到端测试测量文件完成时间、有效吞吐量、重传次数、RTT、`cwnd` 和 `rwnd`。`scripts/benchmark_wire.py` 已经给出编解码微基准的写法，`scripts/run_scenario.py` 负责端到端测量。
 
 ## 7. Python 实现中的特别注意事项
 

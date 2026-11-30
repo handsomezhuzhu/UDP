@@ -99,9 +99,11 @@ python -m rudp_endpoint \
 | `--config` | 否 | MTU、窗口、超时和故障注入配置 |
 | `--log` | 否 | 结构化日志路径 |
 
-当前可运行入口只接入 `stop`。`gbn` 和 `sr` 参数会明确报错，直到对应 ARQ 模块接入 socket 发送路径；不能静默降级为停等。
+当前三个 ARQ 模式都已接入真实 UDP 发送路径：`--mode stop`、`--mode gbn`、`--mode sr` 都由 `src/rudp/file_transfer.py` 的 `TransferSession` 事件循环驱动。停等在引擎内以「窗口为 1 的 GBN」实现，语义与 `arq/stop_and_wait.py` 的独立实现一致；后者保留为 V1 基线实现和单元测试对象。
 
-端点还应提供无文件的控制台模式，用固定字节消息验证双向传输。
+同时给出 `--input` 与 `--output` 时，同一条连接会并行收发两个方向，用于双向同时传输实验。
+
+端点还应提供无文件的控制台模式，用固定字节消息验证双向传输（后续版本）。
 
 ## 3. 配置文件
 
@@ -121,7 +123,8 @@ python -m rudp_endpoint \
     "min_rto_ms": 200,
     "max_rto_ms": 3000,
     "ack_delay_ms": 0,
-    "time_wait_ms": 6000
+    "time_wait_ms": 6000,
+    "linger_ms": 1500
   },
   "congestion": {
     "initial_cwnd_packets": 2,
@@ -143,12 +146,15 @@ python -m rudp_endpoint \
 
 配置校验要求：
 
-- `max_payload > 0` 且加上 44 字节头部不超过允许的 UDP 数据报大小。
+- `max_payload > 0` 且加上 44 字节头部不超过 65507 字节（UDP 最大 Payload）。
 - `window_packets >= 1`；SR 模式不能超过 SACK 可表示的范围。
 - `receive_buffer_bytes >= max_payload`。
-- `min_rto_ms <= initial_rto_ms <= max_rto_ms`。
+- `0 < min_rto_ms <= initial_rto_ms <= max_rto_ms`。
+- `max_retransmissions` 在 `[1, 1000]`，`idle_timeout_ms > 0`。
+- `linger_ms` 在 `[0, 60000]`，默认 1500 ms。
 - 发送端和接收端协商出的参数必须取双方兼容范围。
-- 故障率必须在 `[0, 1]`。
+- 故障率必须在 `[0, 1]`，`delay_ms >= 0`。
+- 配置文件可以带 UTF-8 BOM（读取使用 `utf-8-sig`）。
 
 ## 4. 代码实现约定
 

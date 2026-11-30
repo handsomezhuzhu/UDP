@@ -6,7 +6,7 @@ import threading
 import unittest
 
 from rudp.connection import Connection
-from rudp_endpoint import receive_file, send_file
+from rudp.file_transfer import receive_file, send_file
 
 
 class FileTransferIntegrationTests(unittest.TestCase):

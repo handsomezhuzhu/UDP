@@ -35,6 +35,31 @@ class FaultInjectorTests(unittest.TestCase):
             sender.close()
             receiver.close()
 
+    def test_reorder_holds_one_datagram_and_releases_it_after_the_next(self) -> None:
+        injector = FaultInjector(
+            FaultInjectionConfig(enabled=True, reorder_rate=1.0)
+        )
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(1)
+        try:
+            self.assertEqual(
+                injector.transmit(sender, b"first", receiver.getsockname(), is_ack=False),
+                0,
+            )
+            self.assertEqual(
+                injector.transmit(sender, b"second", receiver.getsockname(), is_ack=False),
+                2,
+            )
+            self.assertEqual(receiver.recvfrom(100)[0], b"second")
+            self.assertEqual(receiver.recvfrom(100)[0], b"first")
+            self.assertEqual(injector.held_packets, 1)
+            self.assertEqual(injector.reordered_packets, 1)
+        finally:
+            sender.close()
+            receiver.close()
+
 
 if __name__ == "__main__":
     unittest.main()

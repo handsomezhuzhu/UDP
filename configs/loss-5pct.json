@@ -3,7 +3,7 @@
     "max_payload": 1200,
     "receive_buffer_bytes": 65536,
     "window_packets": 32,
-    "max_retransmissions": 12,
+    "max_retransmissions": 20,
     "idle_timeout_ms": 30000
   },
   "timer": {
@@ -11,7 +11,8 @@
     "min_rto_ms": 200,
     "max_rto_ms": 3000,
     "ack_delay_ms": 0,
-    "time_wait_ms": 6000
+    "time_wait_ms": 6000,
+    "linger_ms": 1500
   },
   "congestion": {
     "initial_cwnd_packets": 2,
