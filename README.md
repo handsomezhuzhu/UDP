@@ -145,3 +145,4 @@ docs/                        设计、协议、算法、测试、贡献说明
 - 状态机：[docs/state-machine.md](docs/state-machine.md)
 - 测试与实验设计：[docs/testing.md](docs/testing.md)
 - 课程要求逐条核对：[docs/course-requirements.md](docs/course-requirements.md)
+- 成员贡献：[docs/contribution.md](docs/contribution.md)

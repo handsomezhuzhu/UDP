@@ -13,6 +13,7 @@
 7. [Python 实现约定](./python.md)：确认标准库、目录、运行命令和 Python Benchmark。
 8. [实现指南](./implementation.md)：按照里程碑安排编码、配置和运行方式。
 9. [测试规范](./testing.md)：确认测试用例、故障注入、指标和验收标准。
+10. [成员贡献](./contribution.md)：每位成员承担的工作与核验方式。
 
 仓库根目录的 [README](../README.md) 给出安装、运行、测试和实验的完整命令；[变更日志](../CHANGELOG.md) 记录版本演进。
 
