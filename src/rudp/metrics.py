@@ -7,6 +7,21 @@ import json
 from pathlib import Path
 import time
 
+# One window sample every 10 ms gives a readable curve for the short,
+# loopback-scale runs used in the lab, and caps a 40 s run at the limit below.
+SAMPLE_INTERVAL_S = 0.01
+MAX_SAMPLES = 4000
+
+
+@dataclass(slots=True)
+class WindowSample:
+    """One observation of the windows during a transfer."""
+
+    elapsed_ms: float
+    cwnd: int
+    rwnd: int
+    flight: int
+
 
 @dataclass(slots=True)
 class TransferMetrics:
@@ -35,6 +50,7 @@ class TransferMetrics:
     cwnd_min: int | None = None
     cwnd_max: int | None = None
     rtt_samples_ms: list[float] = field(default_factory=list)
+    window_series: list[WindowSample] = field(default_factory=list)
 
     def observe_rwnd(self, value: int) -> None:
         self.rwnd_min = value if self.rwnd_min is None else min(self.rwnd_min, value)
@@ -46,6 +62,41 @@ class TransferMetrics:
 
     def observe_rtt(self, seconds: float) -> None:
         self.rtt_samples_ms.append(round(seconds * 1000.0, 3))
+
+    def observe_window(self, cwnd: int, rwnd: int, flight: int) -> None:
+        """Record a window sample, throttled so long runs stay small.
+
+        The course report needs ``cwnd``/``rwnd`` curves, which min/max alone
+        cannot provide. Samples are rate limited rather than event driven so
+        a burst of ACKs cannot push the trace into the megabytes.
+        """
+
+        elapsed = time.monotonic() - self.started_at
+        if self.window_series:
+            last = self.window_series[-1].elapsed_ms
+            if elapsed * 1000.0 - last < SAMPLE_INTERVAL_S * 1000.0:
+                return
+        if len(self.window_series) >= MAX_SAMPLES:
+            return
+        self.window_series.append(
+            WindowSample(
+                elapsed_ms=round(elapsed * 1000.0, 3),
+                cwnd=max(0, cwnd),
+                rwnd=max(0, rwnd),
+                flight=max(0, flight),
+            )
+        )
+
+    def write_trace(self, path: Path) -> None:
+        """Write the window series as CSV for plotting scripts."""
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes"]
+        lines.extend(
+            f"{sample.elapsed_ms:.3f},{sample.cwnd},{sample.rwnd},{sample.flight}"
+            for sample in self.window_series
+        )
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     @property
     def duration_s(self) -> float:
@@ -90,6 +141,7 @@ class TransferMetrics:
             "rtt_min_ms": min(rtts) if rtts else None,
             "rtt_max_ms": max(rtts) if rtts else None,
             "rtt_samples": len(rtts),
+            "window_samples": len(self.window_series),
         }
 
     def write_json(self, path: Path) -> None:

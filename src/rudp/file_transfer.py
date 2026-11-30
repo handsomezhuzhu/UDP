@@ -476,9 +476,19 @@ class TransferSession:
         metrics = self.send_metrics
         if metrics is None:
             return
-        if self.controller is not None:
-            metrics.observe_cwnd(self.controller.cwnd)
+        cwnd = self.controller.cwnd if self.controller is not None else self.capacity
+        metrics.observe_cwnd(cwnd)
         metrics.observe_rwnd(self.peer_rwnd)
+
+    def _record_window_sample(self) -> None:
+        """Sample the windows after a send attempt, when flight is meaningful."""
+
+        if self.send_metrics is None:
+            return
+        cwnd = self.controller.cwnd if self.controller is not None else self.capacity
+        self.send_metrics.observe_window(
+            cwnd, self.peer_rwnd, self.sender.in_flight_bytes
+        )
 
     def _transmit(self, packet: Packet) -> None:
         self.connection._send(packet)
@@ -538,6 +548,7 @@ class TransferSession:
         for packet in packets:
             self._transmit(packet)
         self.connection.send_next = self.sender.send_next
+        self._record_window_sample()
         return bool(packets)
 
     # -- receiving -------------------------------------------------------
