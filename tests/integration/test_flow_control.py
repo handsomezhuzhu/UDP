@@ -248,14 +248,14 @@ class ConnectionCloseTests(unittest.TestCase):
                 thread.join(timeout=1)
 
 
-    def test_simultaneous_close_terminates_on_both_sides(self) -> None:
-        """Both endpoints closing at once must still finish cleanly.
+    def test_simultaneous_close_is_acknowledged_not_retried(self) -> None:
+        """Both endpoints closing at once must complete without retry storms.
 
         Each side sends FIN and waits for an ACK of its own FIN. In a
-        simultaneous close the peer's FIN arrives instead, so neither side
-        sees the expected ACK and both fall back to exhausting their retries.
-        The important property is that this terminates in bounded time
-        rather than deadlocking, and that both sockets end up closed.
+        simultaneous close the peer's FIN arrives instead. ``close()`` must
+        acknowledge that FIN immediately (otherwise the peer keeps
+        retransmitting) and move through ``CLOSING`` to ``TIME-WAIT`` once its
+        own FIN is acknowledged, rather than exhausting its retries.
         """
 
         receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -291,7 +291,71 @@ class ConnectionCloseTests(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(sender.state, ConnectionState.CLOSED)
             self.assertEqual(receiver.state, ConnectionState.CLOSED)
-            self.assertLess(elapsed, 5.0)
+            # Exhausting three retries at 100 ms each takes at least 300 ms.
+            # A graceful exchange finishes in one round trip.
+            self.assertLess(elapsed, 0.3)
+        finally:
+            sender_socket.close()
+            receiver_socket.close()
+            if thread.is_alive():
+                receiver_socket.close()
+                thread.join(timeout=1)
+
+    def test_peer_fin_while_closing_is_reacknowledged(self) -> None:
+        """A peer that never hears our ACK must get a fresh one.
+
+        After the exchange the closer lingers for ``time_wait``; a
+        retransmitted FIN arriving during that window has to be answered, or
+        the peer exhausts its own retries.
+        """
+
+        receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver_socket.bind(("127.0.0.1", 0))
+        sender_socket.bind(("127.0.0.1", 0))
+        receiver = Connection(receiver_socket)
+        sender = Connection(sender_socket)
+        options = sr_options(flow_config(4096, 0))
+        errors: list[BaseException] = []
+        acks: list[int] = []
+
+        def accept() -> None:
+            try:
+                receiver.accept(options=options, retries=60, timeout=0.08)
+                # Wait for the FIN, ACK it, then keep watching for repeats.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        packet = receiver._receive(time.monotonic() + 0.05)
+                    except (HandshakeError, TimeoutError):
+                        continue
+                    if packet.flags & FLAG_FIN:
+                        acks.append(packet.sequence_number)
+                        receiver._send(
+                            Packet(
+                                flags=FLAG_ACK,
+                                connection_id=receiver.connection_id,
+                                sequence_number=receiver.send_next,
+                                ack_number=(packet.sequence_number + 1) % SEQUENCE_MODULUS,
+                            )
+                        )
+                        break
+            except BaseException as error:  # noqa: BLE001
+                errors.append(error)
+
+        thread = threading.Thread(target=accept)
+        thread.start()
+        try:
+            sender.connect(
+                receiver_socket.getsockname(), options=options, retries=60, timeout=0.08
+            )
+            # A short TIME-WAIT keeps the test fast but still exercises the
+            # re-acknowledge branch.
+            sender.close(timeout=0.1, retries=3, time_wait=0.4)
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(acks), 1)
         finally:
             sender_socket.close()
             receiver_socket.close()
