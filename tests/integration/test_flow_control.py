@@ -9,7 +9,7 @@ import unittest
 from rudp.config import Config, CongestionConfig, FaultInjectionConfig, TimerConfig, TransportConfig
 from rudp.connection import Connection, ConnectionState, HandshakeError
 from rudp.fault_injector import FaultInjector
-from rudp.constants import FLAG_ACK, FLAG_FIN, FLAG_PROBE, SEQUENCE_MODULUS
+from rudp.constants import FLAG_ACK, FLAG_FIN, FLAG_PROBE, SEQUENCE_MODULUS, RECV_BUFFER_SIZE
 from rudp.file_transfer import TransferSession, receive_file, send_file, transfer
 from rudp.options import NegotiatedOptions
 from rudp.packet import Packet, decode
@@ -150,7 +150,7 @@ class FlowControlIntegrationTests(unittest.TestCase):
 
             session._on_timers(time.monotonic())
 
-            datagram, _ = receiver_socket.recvfrom(2048)
+            datagram, _ = receiver_socket.recvfrom(RECV_BUFFER_SIZE)
             packet = decode(datagram)
             self.assertTrue(packet.flags & FLAG_PROBE)
             self.assertTrue(packet.flags & FLAG_ACK)
@@ -200,7 +200,7 @@ class FlowControlIntegrationTests(unittest.TestCase):
 
                 session._on_timers(time.monotonic())
 
-                datagram, _ = receiver_socket.recvfrom(2048)
+                datagram, _ = receiver_socket.recvfrom(RECV_BUFFER_SIZE)
                 packet = decode(datagram)
                 self.assertTrue(packet.flags & FLAG_PROBE)
                 session.abort()

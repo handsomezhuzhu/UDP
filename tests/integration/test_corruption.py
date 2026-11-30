@@ -8,7 +8,7 @@ import unittest
 
 from rudp.config import Config, CongestionConfig, FaultInjectionConfig, TimerConfig, TransportConfig
 from rudp.connection import Connection, ConnectionState
-from rudp.constants import FLAG_ACK, FLAG_DATA, FLAG_SYN
+from rudp.constants import FLAG_ACK, FLAG_DATA, FLAG_SYN, RECV_BUFFER_SIZE
 from rudp.fault_injector import FaultInjector
 from rudp.file_transfer import TransferSession, receive_file, send_file
 from rudp.options import NegotiatedOptions
@@ -145,7 +145,7 @@ class HandshakeResilienceTests(unittest.TestCase):
 
             session._on_packet(duplicate, time.monotonic())
 
-            datagram, _ = receiver_socket.recvfrom(2048)
+            datagram, _ = receiver_socket.recvfrom(RECV_BUFFER_SIZE)
             answer = __import__("rudp.packet", fromlist=["decode"]).decode(datagram)
             self.assertEqual(answer.flags, FLAG_ACK)
             self.assertEqual(answer.ack_number, 200)
