@@ -71,6 +71,13 @@
       "size": 131072
     },
     {
+      "name": "T3-jitter",
+      "config": "configs/jitter.json",
+      "mode": "sr",
+      "cc": "reno",
+      "size": 131072
+    },
+    {
       "name": "T4-reorder",
       "config": "configs/reorder-10pct.json",
       "mode": "sr",
