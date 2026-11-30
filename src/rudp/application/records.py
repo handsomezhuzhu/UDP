@@ -15,6 +15,22 @@ class RecordKind(IntEnum):
     STATUS = 5
 
 
+class ControlCommand(IntEnum):
+    """One-byte commands carried in a CONTROL record body."""
+
+    PAUSE = 1
+    RESUME = 2
+    CANCEL = 3
+
+
+CONTROL_NAMES = {
+    ControlCommand.PAUSE: "PAUSE",
+    ControlCommand.RESUME: "RESUME",
+    ControlCommand.CANCEL: "CANCEL",
+}
+CONTROL_BY_NAME = {name: command for command, name in CONTROL_NAMES.items()}
+
+
 RECORD_HEADER = struct.Struct("!BIQQ")
 RECORD_HEADER_SIZE = RECORD_HEADER.size
 
@@ -82,3 +98,20 @@ def parse_file_meta(record: ApplicationRecord) -> tuple[str, bytes]:
     if len(record.body) != end + 32:
         raise RecordError("invalid file metadata length")
     return record.body[2:end].decode("utf-8"), record.body[end:]
+
+
+def make_control(transfer_id: int, command: ControlCommand) -> ApplicationRecord:
+    return ApplicationRecord(
+        RecordKind.CONTROL, transfer_id, 0, 0, bytes([int(command)])
+    )
+
+
+def parse_control(record: ApplicationRecord) -> ControlCommand:
+    if record.kind is not RecordKind.CONTROL:
+        raise RecordError("not a control record")
+    if len(record.body) != 1:
+        raise RecordError("control record must carry exactly one command byte")
+    try:
+        return ControlCommand(record.body[0])
+    except ValueError as error:
+        raise RecordError("unknown control command") from error
