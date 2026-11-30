@@ -149,22 +149,21 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 
 ### 4.1 仓库内已实现的场景
 
-`configs/matrix.json` 定义的场景与配置文件对应关系如下（每个场景默认重复 3 次）：
+`configs/matrix.json` 按「一次只变一个自变量」组织，每个场景重复 3 次：
 
-| 场景名 | 配置文件 | 模式 / 拥塞控制 | 文件大小 | 说明 |
-| --- | --- | --- | ---: | --- |
-| `T0-ideal` | `configs/no_loss.json` | SR / Reno | 256 KiB | 理想链路，测最高吞吐量 |
-| `T0-ideal-stop` | `configs/no_loss.json` | 停等 / none | 64 KiB | 停等基线 |
-| `T1-loss-1pct-gbn` | `configs/loss-1pct.json` | GBN / Reno | 256 KiB | 1% 丢包下 GBN 行为 |
-| `T1-loss-1pct-sr` | `configs/loss-1pct.json` | SR / Reno | 256 KiB | 1% 丢包下 SR 行为 |
-| `T2-loss-5pct-gbn` | `configs/loss-5pct.json` | GBN / Tahoe | 256 KiB | 5% 丢包下 GBN 与 Tahoe |
-| `T2-loss-5pct-sr` | `configs/loss-5pct.json` | SR / Reno | 256 KiB | 5% 丢包下 SR 与 Reno |
-| `T4-reorder-sr` | `configs/reorder-10pct.json` | SR / Reno | 256 KiB | 10% 乱序 + 1% 损坏 + 2% 重复 |
-| `T3-high-delay` | `configs/high-delay.json` | SR / Reno | 128 KiB | 单向 40 ms 固定时延 |
-| `T8-duplex` | `configs/loss-1pct.json` | SR / Reno | 128 KiB | 双向同时传输 |
-| `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB | 接收方每 100 ms 才消费一批数据，接收缓存 4 KiB |
+| 对比目的 | 场景名 | 配置文件 | ARQ / 拥塞控制 | 文件大小 |
+| --- | --- | --- | --- | ---: |
+| ARQ 基线（无丢包） | `T0-ideal-sr` / `T0-ideal-gbn` / `T0-ideal-stop` | `configs/no_loss.json` | SR·GBN·停等 / Reno·Reno·none | 256 KiB / 256 KiB / 64 KiB |
+| 轻度丢包下的 ARQ 差异 | `T1-arq-gbn` / `T1-arq-sr` | `configs/loss-1pct.json` | GBN / SR，均 Reno | 256 KiB |
+| 中度丢包下的 ARQ 差异 | `T2-arq-gbn` / `T2-arq-sr` | `configs/loss-5pct.json` | GBN / SR，均 Reno | 256 KiB |
+| 拥塞控制差异 | `T2-cc-tahoe` / `T2-cc-reno` | `configs/loss-5pct.json` | 均 SR / Tahoe·Reno | 128 KiB |
+| 高时延 | `T3-high-delay` | `configs/high-delay.json` | SR / Reno | 128 KiB |
+| 乱序 | `T4-reorder` | `configs/reorder-10pct.json` | SR / Reno | 256 KiB |
+| 延迟 ACK | `T5-delayed-ack` | `configs/delayed-ack.json` | SR / Reno | 256 KiB |
+| 慢接收方 | `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB |
+| 双向同时传输 | `T8-duplex` | `configs/loss-1pct.json` | SR / Reno | 128 KiB |
 
-延迟 ACK 属于参数而非独立场景：把任意配置的 `timer.ack_delay_ms` 设为非零（须小于 `min_rto_ms`）即可对比 ACK 数量与吞吐量，报告应说明它与 `T7` 是不同维度的实验。
+**矩阵设计原则**：早期版本把 `T2-loss-5pct-gbn` 设成 GBN+Tahoe、`T2-loss-5pct-sr` 设成 SR+Reno，一次改了两个自变量，差异无法归因。现在 ARQ 对比固定拥塞算法为 Reno，拥塞控制对比固定 ARQ 为 SR。
 
 带宽与抖动（T5、T6）需要虚拟机或路由器侧的 `tc netem` 支持，仓库内的故障注入器不模拟带宽限制，报告中必须区分这两类实验来源。
 
