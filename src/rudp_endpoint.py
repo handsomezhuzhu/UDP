@@ -27,6 +27,17 @@ from rudp.options import (
 )
 
 
+def _version() -> str:
+    """Return the protocol version, or a placeholder if it cannot be read."""
+
+    try:
+        import rudp
+
+        return str(rudp.__version__)
+    except Exception:  # noqa: BLE001 - --version must never fail
+        return "unknown"
+
+
 def parse_address(value: str) -> tuple[str, int]:
     host, separator, port = value.rpartition(":")
     if not separator or not host:
@@ -114,6 +125,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"rudp {_version()}",
+        help="show the protocol implementation version and exit",
+    )
     args = parser.parse_args(argv)
 
     if args.role == "A" and args.peer is None:

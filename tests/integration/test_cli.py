@@ -39,6 +39,21 @@ class CliTests(unittest.TestCase):
         self.assertIn("gbn", result.stdout)
         self.assertIn("sr", result.stdout)
 
+    def test_version_prints_the_protocol_version(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-m", "rudp_endpoint", "--version"],
+            cwd=REPO_ROOT,
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(
+            result.stdout.startswith("rudp "), f"unexpected output: {result.stdout!r}"
+        )
+
     def test_missing_peer_is_a_usage_error(self) -> None:
         result = subprocess.run(
             [
