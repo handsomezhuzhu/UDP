@@ -439,6 +439,28 @@ Tahoe 与 Reno 在 T2（5% 随机丢包）下的中位数分别为 599.6 KB/s �
 6. 检查 RTO 是否使用单调时钟和 Karn 算法。
 7. 最后再检查拥塞控制，不要用调大 RTO 掩盖序号或 ACK 错误。
 
+## 7.5 提交打包
+
+`scripts/package_submission.py` 按课程要求生成「组号-组长姓名.zip」，内含：
+
+```text
+A/            运行点 A 的完整源码 + 运行说明.md + run.ps1 / run.sh
+B/            运行点 B 的完整源码 + 运行说明.md + run.ps1 / run.sh
+shared/       测试、文档、脚本
+report/       技术报告 PDF 与 PPT（若已生成）
+manifest.json 归档清单：组号、组长、文件列表、Python 版本、协议版本
+```
+
+```powershell
+$env:PYTHONPATH = "src"
+python scripts/package_submission.py --group 12 --leader 林洪宽 --check   # 只检查缺什么
+python scripts/package_submission.py --group 12 --leader 林洪宽           # 生成 submission/12-林洪宽.zip
+```
+
+两条命令都会列出仍缺失的材料（报告 PDF、PPT）。**缺材料时返回非零**，避免交出一个看似完整、实则缺少报告或 PPT 的压缩包。
+
+`run.ps1` / `run.sh` 只设置 `PYTHONPATH`、不预设任何业务参数——早期版本把 `--role` 写进包装脚本，导致文档里每条命令都变成重复参数错误。已实测：解压后只用 A、B 两个目录即可完成一次真实传输且哈希一致。
+
 ## 8. 实验结果保存
 
 运行脚本自动创建以下目录：
