@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import threading
 import time
 from typing import Iterator
 
@@ -398,6 +399,18 @@ class TransferSession:
         # silent accounting drift into something the run summary can show.
         self.window_violations = 0
         self.cancelled_reason = ""
+        # Control records queued by cancel(); PAUSE/RESUME are advisory and
+        # go out on PROBE datagrams instead. The outbox still exists because
+        # cancel() is public and is commonly called from another thread (a
+        # UI, a watchdog); the ARQ queue is owned by the run loop, so
+        # appending to it directly would race with ``pending.pop(0)``.
+        self._control_outbox: deque[bytes] = deque()
+        self._control_lock = threading.Lock()
+        # Last PAUSE/RESUME state that was actually queued. A caller may poll
+        # or re-assert a policy as often as it likes; without this the outbox
+        # grows without bound and the trailing records keep the transfer open
+        # after the file is already delivered.
+        self._requested_pause: bool | None = None
         # Set when the receiver asks us to stop (CONTROL PAUSE) and
         # cleared by RESUME. Retransmissions keep running: a pause must
         # not turn into a stall that the peer has to time out on.
@@ -458,25 +471,98 @@ class TransferSession:
         return self.send_metrics
 
     def request_pause(self) -> None:
-        """Ask the peer to stop sending new data (CONTROL PAUSE)."""
+        """Ask the peer to stop sending new data (CONTROL PAUSE).
 
-        self._send_control(ControlCommand.PAUSE)
+        Repeating the request is a no-op: the peer already knows. That matters
+        because a caller is likely to re-assert a policy on a timer, and each
+        duplicate would otherwise become another reliable record competing
+        with the file data for the window.
+        """
+
+        self._set_peer_command(ControlCommand.PAUSE)
 
     def request_resume(self) -> None:
         """Allow the peer to continue (CONTROL RESUME)."""
 
-        self._send_control(ControlCommand.RESUME)
+        self._set_peer_command(ControlCommand.RESUME)
 
-    def _send_control(self, command: ControlCommand) -> None:
-        if self.inbound is not None:
-            transfer_id = self.inbound.transfer_id
-        elif self.outbound is not None:
-            transfer_id = self.outbound.transfer_id
-        else:
-            raise TransferError("no transfer to control")
-        if transfer_id is None:
-            raise TransferError("cannot control a transfer that has not started")
-        self.sender.queue(encode_record(make_control(transfer_id, command)))
+    def _set_peer_command(self, command: ControlCommand) -> None:
+        """Send PAUSE/RESUME as an advisory, coalesced signal.
+
+        These are *state assertions*, not events: only the latest one matters
+        and a repeat carries no information. Queuing them as reliable records
+        looked tidier but was actively harmful - an application that
+        re-asserts its policy on a timer (or a UI that flips a checkbox) grew
+        the send queue without bound, and the trailing records kept the
+        transfer alive long after the file had been delivered, until it timed
+        out.
+
+        They are therefore carried in a PROBE datagram, which consumes no
+        sequence number and needs no acknowledgement. The session remembers
+        what it asked for, so a lost assertion is repaired by the next one.
+        CANCEL stays on the reliable path because it is a terminal event that
+        must not be lost.
+        """
+
+        pause = command is ControlCommand.PAUSE
+        if self._requested_pause is pause:
+            return
+        transfer_id = self._control_transfer_id()
+        self._requested_pause = pause
+        packet = Packet(
+            flags=FLAG_PROBE | FLAG_ACK,
+            connection_id=self.connection.connection_id,
+            sequence_number=self.connection.send_next,
+            ack_number=self.connection.receive_next,
+            receive_window=self._advertised_window(),
+            payload=encode_record(make_control(transfer_id, command)),
+        )
+        try:
+            self.connection._send(packet)
+        except OSError:
+            # Advisory: losing one only costs the peer a stale state, which
+            # the next assertion corrects.
+            pass
+
+    def _control_transfer_id(self) -> int:
+        if self.inbound is not None and self.inbound.transfer_id is not None:
+            return self.inbound.transfer_id
+        if self.outbound is not None:
+            return self.outbound.transfer_id
+        raise TransferError("cannot control a transfer that has not started")
+
+    def _drain_control_outbox(self) -> None:
+        """Move queued CANCEL records into the ARQ queue (run-loop thread).
+
+        ``cancel`` is a public entry point and is commonly called from another
+        thread; the ARQ queue belongs to the run loop, so the record goes
+        through this outbox rather than being appended directly.
+        """
+
+        if not self._control_outbox:
+            return
+        with self._control_lock:
+            pending = list(self._control_outbox)
+            self._control_outbox.clear()
+        for payload in pending:
+            self.sender.queue(payload)
+
+    def _apply_advisory_control(self, payload: bytes) -> None:
+        """Handle a PAUSE/RESUME assertion carried by a PROBE datagram."""
+
+        try:
+            record = decode_record(payload)
+            if record.kind is not RecordKind.CONTROL:
+                return
+            command = parse_control(record)
+        except RecordError:
+            # Advisory datagrams may be malformed; a bad one must not kill a
+            # healthy transfer.
+            return
+        if command is ControlCommand.CANCEL:
+            raise TransferError("peer cancelled the transfer")
+        self.peer_paused = command is ControlCommand.PAUSE
+        self.last_peer_control = CONTROL_NAMES[command]
 
     def cancel(self, reason: str = "") -> None:
         """Send a CANCEL control record for the current outbound transfer.
@@ -489,9 +575,11 @@ class TransferSession:
 
         if self.outbound is None:
             raise TransferError("no outbound transfer to cancel")
-        self.sender.queue(
-            encode_record(make_control(self.outbound.transfer_id, ControlCommand.CANCEL))
+        payload = encode_record(
+            make_control(self.outbound.transfer_id, ControlCommand.CANCEL)
         )
+        with self._control_lock:
+            self._control_outbox.append(payload)
         self.cancelled_reason = reason
 
     def receive_file(self, output: Path) -> TransferMetrics:
@@ -518,6 +606,7 @@ class TransferSession:
         try:
             while True:
                 now = time.monotonic()
+                self._drain_control_outbox()
                 self._drain_backlog(now)
                 if self._flush_new_data(now):
                     self.ack_pending = False
@@ -938,6 +1027,8 @@ class TransferSession:
 
         progressed = False
         if packet.flags & FLAG_PROBE:
+            if packet.payload:
+                self._apply_advisory_control(packet.payload)
             self.ack_pending = True
             progressed = True
         if packet.flags & FLAG_ACK:
