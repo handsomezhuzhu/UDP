@@ -61,6 +61,8 @@ flush_new_data(now):
 
 控制报文 SYN 和 FIN 也要占用序号，但不计入应用 `bytes_in_flight`；它们有自己的控制定时器。
 
+`pending_queue` 必须一次填充到当前有效窗口，而不是每轮只取一条记录。实现中若每轮只排队一条，发送方将永远只有一个报文在途：滑动窗口、`cwnd` 增长和延迟 ACK 的「每两个报文一次确认」全部失效，吞吐量被锁死在「一个报文一个 RTT」。`TransferSession._flush_new_data()` 因此按 `min(peer_rwnd, window_packets × MSS)` 预填队列。
+
 ## 3. 停等协议
 
 停等模式只允许一个可靠报文处于未确认状态。
@@ -280,9 +282,34 @@ on_sr_timeout(seq, now):
 
 ### 6.1 ACK 发送策略
 
-V1 使用立即 ACK，先保证逻辑简单。V3 可选延迟 ACK：最多延迟 10 ms，或每收到两个连续 DATA 就发送一次；收到乱序、重复、FIN 或缺口数据时立即 ACK。
+`ack_delay_ms = 0`（默认）时每个按序到达的 DATA 立即确认，这是 V1 规则。设为正数后启用延迟 ACK：
 
-ACK 不能因为延迟策略丢失。连接空闲且存在 `ack_pending` 时，ACK 定时器到期必须发送独立 ACK。
+```text
+on_in_order_data(now):
+    pending_ack_segments += 1
+    if ack_delay == 0 or not delivered or pending_ack_segments >= 2 or rwnd == 0:
+        send_ack_now()
+    elif ack_deadline is None:
+        ack_deadline = now + ack_delay
+```
+
+四条立即确认的例外都有明确理由：
+
+1. `ack_delay == 0` 即关闭该优化。
+2. 乱序或重复报文必须立刻 ACK：发送方的快速重传依赖连续重复的累计 ACK，延迟会掩盖缺口。
+3. 已累计两个按序报文，达到「每两个 DATA 一次 ACK」的上限。
+4. 接收窗口降到 0，必须让发送方立刻知道要停。
+
+ACK 不能因为延迟策略丢失：`ack_deadline` 参与 `next_wait()` 的计算，事件循环最迟在到期时发送；等待窗口结束进入 `linger` 阶段前也会先把挂起的 ACK 冲刷出去，否则传输的最后一个 `FILE_END` 会等到对端重传。配置校验要求 `ack_delay_ms < min_rto_ms`，避免延迟本身就触发重传。
+
+延迟 ACK 的收益取决于 RTT 与延迟的相对大小，本仓库的实测结果可以直接写进报告：
+
+| 链路 | 立即 ACK | 40 ms 延迟 ACK | 现象 |
+| --- | ---: | ---: | --- |
+| 本机回环（RTT ≈ 0） | 17.5 MB/s，ACK/DATA = 1.00 | 8.7 MB/s，ACK/DATA = 0.51 | ACK 减半，但延迟成了瓶颈，吞吐量腰斩 |
+| 40 ms 单向时延 | 27.9 KB/s，ACK/DATA = 1.01 | 27.8 KB/s，ACK/DATA = 0.60 | ACK 减少 40%，吞吐量几乎不变 |
+
+结论：延迟 ACK 的收益在「延迟远小于 RTT」的链路上才体现；在回环这种 RTT 接近零的环境里，它只会推迟窗口推进。实验中必须注明所用链路，否则「延迟 ACK 减少 ACK 数量」这一结论无法解释吞吐量的变化。
 
 ### 6.2 三个重复 ACK
 

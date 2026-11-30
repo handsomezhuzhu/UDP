@@ -42,6 +42,7 @@
 | U-CC-03 | 拥塞控制 | Reno 快速恢复状态转移正确 |
 | U-FLOW-01 | 流量控制 | 接收缓存满时通告零窗口 |
 | U-FLOW-02 | 流量控制 | 窗口恢复后发送方继续发送 |
+| U-ACK-04 | 延迟 ACK | 延迟为 0 时立即确认；延迟为正时首包挂起、次包立即确认；乱序包立即确认；`ack_deadline` 参与 `next_wait()`（`test_delayed_ack.py`） |
 | U-FAULT-01 | 故障注入 | 全丢包率不发包、重复与乱序顺序正确（`test_fault_injector.py`） |
 | U-METRIC-01 | 指标 | 摘要含吞吐量与 RTT 统计，可落盘（`test_metrics.py`） |
 | U-CONF-01 | 配置 | 合法配置加载、非法参数与 BOM 处理（`test_config.py`） |
@@ -64,6 +65,7 @@
 | I-DATA-07 | DATA 乱序 | SR 缓存后恢复，哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-08 | 顺序双向传输 | 两个方向先后完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
+| I-DATA-10 | 延迟 ACK 传输 | 20 ms 延迟下传输成功、无多余超时，且 ACK 数少于 DATA 数 | `test_delayed_ack.py` |
 | I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
 | I-CLOSE-02 | 同时关闭 | 双端在有限时间内退出并关闭 socket | `test_flow_control.py` |
 | I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | `test_flow_control.py` |
@@ -158,6 +160,8 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 | `T3-high-delay` | `configs/high-delay.json` | SR / Reno | 128 KiB | 单向 40 ms 固定时延 |
 | `T8-duplex` | `configs/loss-1pct.json` | SR / Reno | 128 KiB | 双向同时传输 |
 | `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB | 接收方每 100 ms 才消费一批数据，接收缓存 4 KiB |
+
+延迟 ACK 属于参数而非独立场景：把任意配置的 `timer.ack_delay_ms` 设为非零（须小于 `min_rto_ms`）即可对比 ACK 数量与吞吐量，报告应说明它与 `T7` 是不同维度的实验。
 
 带宽与抖动（T5、T6）需要虚拟机或路由器侧的 `tc netem` 支持，仓库内的故障注入器不模拟带宽限制，报告中必须区分这两类实验来源。
 
