@@ -109,6 +109,50 @@ class InboundControlTests(unittest.TestCase):
 
         self.assertIn("cancel", str(caught.exception).lower())
 
+    def test_pause_does_not_look_like_a_cancellation(self) -> None:
+        """Only CANCEL may set the cancelled marker."""
+
+        stream, _ = self._stream()
+
+        stream.feed(encode_record(make_control(1, ControlCommand.PAUSE)))
+
+        self.assertIsNone(stream.cancelled)
+        self.assertEqual(stream.last_control, "PAUSE")
+        self.assertFalse(stream.done)
+
+    def test_control_for_another_transfer_is_ignored(self) -> None:
+        """A stale CANCEL from a previous transfer must not abort this one."""
+
+        stream, _ = self._stream()
+        digest = hashlib.sha256(b"").digest()
+        stream.feed(
+            encode_record(
+                ApplicationRecord(
+                    RecordKind.FILE_META,
+                    42,
+                    0,
+                    0,
+                    __import__(
+                        "rudp.application.records", fromlist=["make_file_meta"]
+                    ).make_file_meta(42, "out.bin", 0, digest).body,
+                )
+            )
+        )
+
+        # Transfer 41 is not this one.
+        stream.feed(encode_record(make_control(41, ControlCommand.CANCEL)))
+
+        self.assertIsNone(stream.cancelled)
+        self.assertFalse(stream.done)
+
+    def test_cancel_before_metadata_still_aborts(self) -> None:
+        """The sender may give up before FILE_META is even queued."""
+
+        stream, _ = self._stream()
+
+        with self.assertRaises(TransferError):
+            stream.feed(encode_record(make_control(9, ControlCommand.CANCEL)))
+
     def test_status_records_are_ignored_after_metadata(self) -> None:
         """STATUS is accepted (and ignored) once a transfer is under way."""
 

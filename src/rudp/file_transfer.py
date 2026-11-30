@@ -178,6 +178,7 @@ class InboundStream:
         # TransferError so the caller sees a definite outcome instead of a
         # silent truncation.
         self.cancelled: str | None = None
+        self.last_control: str | None = None
 
     def feed(self, payload: bytes) -> None:
         if self.done:
@@ -221,8 +222,14 @@ class InboundStream:
             command = parse_control(record)
         except RecordError as error:
             raise TransferError(f"malformed control record: {error}") from error
-        self.cancelled = CONTROL_NAMES[command]
+        # A CANCEL aimed at some other transfer must not abort this one: the
+        # check cannot wait until "assembler is not None" because CANCEL may
+        # legitimately arrive before FILE_META (the sender gave up that early).
+        if self.transfer_id is not None and record.transfer_id != self.transfer_id:
+            return
+        self.last_control = CONTROL_NAMES[command]
         if command is ControlCommand.CANCEL:
+            self.cancelled = CONTROL_NAMES[command]
             raise TransferError("peer cancelled the transfer")
 
     def abort(self) -> None:
