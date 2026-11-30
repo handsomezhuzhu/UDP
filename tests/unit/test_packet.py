@@ -1,6 +1,6 @@
 import unittest
 
-from rudp.constants import FLAG_ACK, FLAG_DATA, HEADER_SIZE
+from rudp.constants import FLAG_ACK, FLAG_DATA, HEADER_SIZE, WIRE_MAX_PAYLOAD
 from rudp.packet import Packet, PacketError, decode, encode
 
 
@@ -45,6 +45,39 @@ class PacketTests(unittest.TestCase):
 
         with self.assertRaises(PacketError):
             encode(packet, max_payload=4)
+
+    def test_default_limit_is_the_wire_limit_not_the_recommendation(self) -> None:
+        """The codec must accept anything a UDP datagram can carry.
+
+        Defaulting to the recommended 1200 bytes made a configured
+        max_payload above that unreachable: encode() rejected the packet the
+        transport layer had just been told to build.
+        """
+
+        payload = b"x" * 9000
+        packet = Packet(
+            flags=FLAG_DATA,
+            connection_id=1,
+            sequence_number=2,
+            ack_number=3,
+            payload=payload,
+        )
+
+        encoded = encode(packet)
+
+        self.assertEqual(decode(encoded).payload, payload)
+
+    def test_a_payload_larger_than_a_udp_datagram_is_rejected(self) -> None:
+        packet = Packet(
+            flags=FLAG_DATA,
+            connection_id=1,
+            sequence_number=2,
+            ack_number=3,
+            payload=b"x" * (WIRE_MAX_PAYLOAD + 1),
+        )
+
+        with self.assertRaises(PacketError):
+            encode(packet)
 
 
 if __name__ == "__main__":
