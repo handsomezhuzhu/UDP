@@ -74,6 +74,7 @@
 | I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-10 | 延迟 ACK 传输 | 20 ms 延迟下传输成功、无多余超时，且 ACK 数少于 DATA 数 | `test_delayed_ack.py` |
 | I-ERR-01 | 本地配置错误 | 发送端建不起传输时发 RST，对端立刻失败而不是等空闲超时 | `test_windowed_transfer.py` |
+| I-ERR-02 | 重传上限触发 | 发送 3 次 RST，对端在毫秒级失败并收到原因，而不是等空闲超时 | `test_failure_propagation.py` |
 | I-DATA-11 | 报文损坏 | 25% 损坏率下握手仍能建立并完成传输，坏包计入 `checksum_errors` 且不交付 | `test_corruption.py` |
 | I-CONN-04 | 重复 SYN-ACK | 已建立后再收到 SYN-ACK 会重发最终 ACK | `test_corruption.py` |
 | I-CONN-05 | 一个监听 socket 服务多连接 | `close(close_socket=False)` 后 socket 仍可用 | `test_listener_reuse.py` |
