@@ -179,6 +179,7 @@ class InboundStream:
         # silent truncation.
         self.cancelled: str | None = None
         self.last_control: str | None = None
+        self.paused = False
 
     def feed(self, payload: bytes) -> None:
         if self.done:
@@ -231,6 +232,10 @@ class InboundStream:
         if command is ControlCommand.CANCEL:
             self.cancelled = CONTROL_NAMES[command]
             raise TransferError("peer cancelled the transfer")
+        if command is ControlCommand.PAUSE:
+            self.paused = True
+        elif command is ControlCommand.RESUME:
+            self.paused = False
 
     def abort(self) -> None:
         if self.assembler is not None and not self.assembler.finished:
@@ -324,6 +329,11 @@ class TransferSession:
         # silent accounting drift into something the run summary can show.
         self.window_violations = 0
         self.cancelled_reason = ""
+        # Set when the receiver asks us to stop (CONTROL PAUSE) and
+        # cleared by RESUME. Retransmissions keep running: a pause must
+        # not turn into a stall that the peer has to time out on.
+        self.peer_paused = False
+        self.last_peer_control: str | None = None
         # Delayed ACK (algorithm 6.1): hold the ACK for ack_delay_ms at most,
         # and never for more than two in-order segments. Zero means every
         # accepted segment is acknowledged immediately, which is the V1 rule.
@@ -377,6 +387,27 @@ class TransferSession:
         self.send_metrics.bytes_total = self.outbound.total_size
         self.send_metrics.started_at = _now()
         return self.send_metrics
+
+    def request_pause(self) -> None:
+        """Ask the peer to stop sending new data (CONTROL PAUSE)."""
+
+        self._send_control(ControlCommand.PAUSE)
+
+    def request_resume(self) -> None:
+        """Allow the peer to continue (CONTROL RESUME)."""
+
+        self._send_control(ControlCommand.RESUME)
+
+    def _send_control(self, command: ControlCommand) -> None:
+        if self.inbound is not None:
+            transfer_id = self.inbound.transfer_id
+        elif self.outbound is not None:
+            transfer_id = self.outbound.transfer_id
+        else:
+            raise TransferError("no transfer to control")
+        if transfer_id is None:
+            raise TransferError("cannot control a transfer that has not started")
+        self.sender.queue(encode_record(make_control(transfer_id, command)))
 
     def cancel(self, reason: str = "") -> None:
         """Send a CANCEL control record for the current outbound transfer.
@@ -449,6 +480,12 @@ class TransferSession:
                 if packet is not None and self._on_packet(packet, time.monotonic()):
                     self.last_progress = time.monotonic()
                 self._on_timers(time.monotonic())
+        except BaseException:
+            # Clean up partial output here as well as in transfer(): a caller
+            # that drives the session directly would otherwise leave the part
+            # file open (and on disk) until the process exits.
+            self.abort()
+            raise
         finally:
             self._flush_held_datagram()
             # Release the input file even on the success path: the generator
@@ -718,6 +755,12 @@ class TransferSession:
         return self.outbound is not None and not self.outbound.finished
 
     def _flush_new_data(self, now: float) -> bool:
+        if self.peer_paused:
+            # The receiver asked us to stop. Retransmission timers keep
+            # running (see _on_timers), so unacknowledged data is still
+            # protected; only new records are held back.
+            self._record_metrics()
+            return False
         window_bytes = (
             self.peer_rwnd
             if self.controller is None
@@ -816,10 +859,38 @@ class TransferSession:
             progressed = True
         if packet.flags & FLAG_DATA:
             if self.inbound is None:
-                raise TransferError("received file data but no output file is configured")
+                # A send-only session still has to honour CONTROL records: the
+                # receiver uses them to pause, resume or cancel. Anything else
+                # really is a protocol error.
+                if not self._on_control_payload(packet.payload):
+                    raise TransferError(
+                        "received file data but no output file is configured"
+                    )
+                self._schedule_ack(now)
+                return True
             progressed |= self._on_data(packet)
+            self.peer_paused = self.inbound.paused
             self._schedule_ack(now)
         return progressed
+
+    def _on_control_payload(self, payload: bytes) -> bool:
+        """Apply a CONTROL record that arrived on a send-only session."""
+
+        try:
+            record = decode_record(payload)
+        except RecordError:
+            return False
+        if record.kind is not RecordKind.CONTROL:
+            return False
+        try:
+            command = parse_control(record)
+        except RecordError as error:
+            raise TransferError(f"malformed control record: {error}") from error
+        if command is ControlCommand.CANCEL:
+            raise TransferError("peer cancelled the transfer")
+        self.peer_paused = command is ControlCommand.PAUSE
+        self.last_peer_control = CONTROL_NAMES[command]
+        return True
 
     def _on_ack(self, packet: Packet, now: float) -> bool:
         self.peer_rwnd = packet.receive_window
