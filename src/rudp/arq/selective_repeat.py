@@ -52,6 +52,12 @@ class SelectiveRepeatSender:
             if not segment.acknowledged
         )
 
+    @property
+    def pending_bytes(self) -> int:
+        """Return how many bytes are queued but not yet assigned a sequence."""
+
+        return sum(len(payload) for payload in self.pending)
+
     def queue(self, data: bytes) -> None:
         if not data:
             return

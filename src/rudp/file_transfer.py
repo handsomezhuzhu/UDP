@@ -248,6 +248,13 @@ class TransferSession:
         self.backlog_bytes = 0
         self.last_advertised_window: int | None = None
         self.window_update_threshold = max(1, 2 * self.payload_limit)
+        # Delayed ACK (algorithm 6.1): hold the ACK for ack_delay_ms at most,
+        # and never for more than two in-order segments. Zero means every
+        # accepted segment is acknowledged immediately, which is the V1 rule.
+        self.ack_delay = config.timer.ack_delay_ms / 1000.0
+        self.ack_deadline: float | None = None
+        self.pending_ack_segments = 0
+        self._ack_immediately = False
 
     # -- configuration ---------------------------------------------------
 
@@ -322,6 +329,13 @@ class TransferSession:
                 self._drain_backlog(now)
                 if self._flush_new_data(now):
                     self.ack_pending = False
+                # A held ACK becomes due when the delay expires; the deadline
+                # is only ever an upper bound, never a reason to drop the ACK.
+                if (
+                    self.ack_deadline is not None
+                    and now >= self.ack_deadline
+                ):
+                    self.ack_pending = True
                 if self.ack_pending:
                     self._send_ack()
                     self.ack_pending = False
@@ -371,6 +385,12 @@ class TransferSession:
         """
 
         deadline = time.monotonic() + max(0.0, self.config.timer.linger_ms / 1000.0)
+        # Flush an ACK that the delay policy was still holding. Without this
+        # the last DATA/FILE_END of a transfer would wait for a retransmission
+        # even though it had already been delivered and verified.
+        if self.pending_ack_segments or self.ack_pending or self.ack_deadline is not None:
+            self._send_ack()
+            self.ack_pending = False
         while not self.peer_fin and time.monotonic() < deadline:
             packet = self._receive(0.05)
             if packet is None:
@@ -460,6 +480,8 @@ class TransferSession:
             deadlines.append(self.last_probe + 1.0)
         if self.backlog:
             deadlines.append(self.backlog[0][0] + self.consumer_delay)
+        if self.ack_deadline is not None:
+            deadlines.append(self.ack_deadline)
         wait = 0.2 if not deadlines else max(0.0, min(min(deadlines) - now, 0.5))
         injector = self.connection.fault_injector
         if injector is not None and getattr(injector, "has_held_datagram", False):
@@ -530,30 +552,64 @@ class TransferSession:
             )
         )
         self.last_advertised_window = window
+        self.ack_deadline = None
+        self.pending_ack_segments = 0
+        self._ack_immediately = False
         if self.receive_metrics is not None:
             self.receive_metrics.ack_packets_sent += 1
 
-    def _flush_new_data(self, now: float) -> bool:
-        while (
-            not self.sender.pending
-            and self.outbound is not None
-            and not self.outbound.finished
+    def _schedule_ack(self, now: float) -> None:
+        """Decide whether this data segment is acknowledged now or shortly.
+
+        Immediate ACK is required whenever delaying would change protocol
+        behaviour: out-of-order or duplicate data (fast retransmit depends on
+        seeing the repeated cumulative ACK), a closed receive window, and of
+        course ``ack_delay_ms == 0``. Otherwise the ACK is held for at most
+        ``ack_delay_ms`` or until two segments have arrived.
+        """
+
+        self.pending_ack_segments += 1
+        if (
+            self.ack_delay <= 0
+            or self._ack_immediately
+            or self.pending_ack_segments >= 2
+            or self._advertised_window() == 0
         ):
-            record = self.outbound.next_record()
-            if record is None:
-                break
-            self.sender.queue(record)
+            self.ack_pending = True
+            self.ack_deadline = None
+            return
+        if self.ack_deadline is None:
+            self.ack_deadline = now + self.ack_delay
+
+    def _flush_new_data(self, now: float) -> bool:
+        window_bytes = (
+            self.peer_rwnd
+            if self.controller is None
+            else min(self.peer_rwnd, self.controller.cwnd)
+        )
+
+        # Queue enough records to cover the whole send window. Queuing a single
+        # record per loop left the sender permanently at one segment in flight,
+        # so the sliding window, cwnd growth and delayed ACK grouping never got
+        # a chance to do anything.
+        if self.outbound is not None and not self.outbound.finished:
+            target = min(
+                window_bytes, self.config.transport.window_packets * self.payload_limit
+            )
+            while (
+                not self.outbound.finished
+                and self.sender.pending_bytes < target
+            ):
+                record = self.outbound.next_record()
+                if record is None:
+                    break
+                self.sender.queue(record)
 
         if not self.sender.pending and not self.sender.outstanding:
             self._record_metrics()
             return False
 
         self._record_metrics()
-        window_bytes = (
-            self.peer_rwnd
-            if self.controller is None
-            else min(self.peer_rwnd, self.controller.cwnd)
-        )
         budget = max(0, window_bytes - self.sender.in_flight_bytes)
         packets = self.sender.poll_new_packets(
             now,
@@ -615,7 +671,7 @@ class TransferSession:
             if self.inbound is None:
                 raise TransferError("received file data but no output file is configured")
             progressed |= self._on_data(packet)
-            self.ack_pending = True
+            self._schedule_ack(now)
         return progressed
 
     def _on_ack(self, packet: Packet, now: float) -> bool:
@@ -706,6 +762,10 @@ class TransferSession:
                     pass
                 else:
                     metrics.out_of_order += 1
+
+        # Duplicates and out-of-order data must be acknowledged at once: the
+        # sender's fast-retransmit path counts repeated cumulative ACKs.
+        self._ack_immediately = not delivered
 
         received_at = time.monotonic()
         for payload in delivered:

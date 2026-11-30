@@ -58,6 +58,12 @@ class GoBackNSender:
 
         return sum(len(segment.packet.payload) for segment in self.outstanding.values())
 
+    @property
+    def pending_bytes(self) -> int:
+        """Return how many bytes are queued but not yet assigned a sequence."""
+
+        return sum(len(payload) for payload in self.pending)
+
     def queue(self, data: bytes) -> None:
         """Queue application data, splitting it into DATA-sized chunks."""
 
