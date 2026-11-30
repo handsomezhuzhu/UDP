@@ -938,10 +938,11 @@ class TransferSession:
     def _finalize(self) -> None:
         if self.send_metrics is not None and self.outbound is not None:
             self.send_metrics.retransmissions = self.sender.retransmissions
-            self.send_metrics.window_violations = self.window_violations
             self.send_metrics.bytes_delivered = self.outbound.total_size
             self.send_metrics.finish()
         if self.receive_metrics is not None and self.inbound is not None:
+            # A window violation is the receiver noticing that the sender sent
+            # past the advertised window, so it belongs to the receive side.
             self.receive_metrics.window_violations = self.window_violations
             self.receive_metrics.bytes_delivered = self.inbound.expected_size or 0
             self.receive_metrics.finish()
