@@ -34,10 +34,9 @@ MODES = ("stop", "gbn", "sr")
 
 
 def _random_config(rng: random.Random, mode: str) -> Config:
-    # ``source.bin`` needs 65 bytes for FILE_META (21 header + 2 length +
-    # 10 name + 32 digest), so 64 would fail before any data is sent - a
-    # configuration error, not a protocol fault.
-    payload = rng.choice((128, 256, 512, 1200))
+    # Metadata is fragmented when it does not fit, so tiny payloads are legal
+    # now. 32 is the smallest that still leaves one byte of record body.
+    payload = rng.choice((32, 48, 64, 128, 256, 512, 1200))
     buffer = rng.choice((payload, payload * 2, payload * 8, payload * 32, 65536))
     tmo = rng.choice((80, 150, 300))
     return Config(
