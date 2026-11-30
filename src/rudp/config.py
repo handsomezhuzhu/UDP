@@ -51,6 +51,10 @@ class FaultInjectionConfig:
     reorder_rate: float = 0.0
     corrupt_rate: float = 0.0
     delay_ms: int = 0
+    # Uniform jitter added on top of delay_ms, in milliseconds. Modelling
+    # it here keeps the 'does jitter change the result' experiment inside
+    # the repository instead of depending on a tc netem setup.
+    jitter_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +133,8 @@ def _validate(config: Config) -> Config:
         raise ValueError("congestion algorithm must be none, tahoe or reno")
     if config.fault_injection.delay_ms < 0:
         raise ValueError("fault-injection delay_ms cannot be negative")
+    if not 0 <= config.fault_injection.jitter_ms <= 60000:
+        raise ValueError("fault-injection jitter_ms must be between 0 and 60000")
     rates = (
         config.fault_injection.drop_rate,
         config.fault_injection.ack_drop_rate,
