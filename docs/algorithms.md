@@ -349,6 +349,19 @@ rwnd = max(receive_capacity - receive_buffer_bytes, 0)
 
 接收端每次发送 ACK 时携带 `rwnd`。应用层消费缓存数据后，如果新窗口大于最近通告窗口的一半，或者从零窗口恢复，发送窗口更新 ACK。
 
+实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 保存已按序交付、但被消费者延迟处理的记录，`_buffered_bytes()` 返回 `backlog_bytes + SR 乱序缓存`，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
+
+窗口更新规则为：
+
+```text
+if previous_rwnd == 0 and rwnd > 0:          send_window_update()
+elif rwnd - previous_rwnd >= 2 * MSS:        send_window_update()
+```
+
+阈值取两个 MSS（本实现为 `2 * max_payload`），避免每消费一条记录就发一个 ACK。窗口更新是普通 ACK，不占序号，也不需要单独定时器。
+
+`transport.consumer_delay_ms`（CLI 为 `--read-delay-ms`）让已交付记录在 backlog 中停留指定毫秒，用来模拟「接收方应用读得慢」的实验场景；对端因此会看到 `rwnd` 收缩、甚至降到一个 MSS 以下而暂停发送。
+
 ### 8.1 零窗口探测
 
 ```text
@@ -358,7 +371,7 @@ if peer_rwnd == 0 and pending_queue is not empty:
         probe_timer.restart()
 ```
 
-探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。探测间隔可以采用 1 s、2 s、4 s 的指数退避，上限为 8 s。
+探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
 
 ## 9. 拥塞控制
 
