@@ -9,7 +9,8 @@
 - **慢消费者与流量控制实验**：`transport.consumer_delay_ms`（CLI `--read-delay-ms`）把已交付记录暂存在 backlog 中，使接收窗口真实收缩到 0 再恢复；`configs/slow-consumer.json` 与 `T7-slow-consumer` 场景补上了原先缺失的流量控制实验。
 - **窗口更新 ACK**：窗口从 0 恢复或增长超过两个 MSS 时主动发送 ACK，发送方不必等 1 s 的零窗口探测。
 - **FIN 到达时强制排空 backlog**：对端已发 FIN 时不再等待模拟的消费延迟，避免误报「peer closed before sending the whole file」。
-- **测试**：新增 `tests/integration/test_flow_control.py`（慢消费者窗口收缩、零窗口 PROBE、FIN 丢失重传、非法延迟拒绝）与 CLI 参数校验用例，测试总数 72 → 77。
+- **窗口时间序列与曲线**：`--trace` 输出 `elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes` CSV，`scripts/plot_windows.py` 渲染为无第三方依赖的 SVG，补上了报告要求的 `cwnd`—时间曲线。
+- **测试**：新增 `tests/integration/test_flow_control.py`（慢消费者窗口收缩、零窗口 PROBE、FIN 丢失重传、非法延迟拒绝）与 CLI 参数校验用例，测试总数 72 → 83。
 
 ### 变更
 

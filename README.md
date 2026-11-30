@@ -6,7 +6,7 @@
 
 - 当前版本：`0.2.0`
 - 语言与依赖：Python 3.10+，只使用标准库
-- 测试：77 个单元/集成测试，全部基于真实回环 UDP socket
+- 测试：83 个单元/集成测试，全部基于真实回环 UDP socket
 - 文档：[技术文档索引](docs/README.md)、[变更日志](CHANGELOG.md)
 
 ## 1. 功能一览
@@ -71,6 +71,7 @@ python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 127.0.0.1:9002 `
 | `--cc none\|tahoe\|reno` | 否 | 拥塞控制，默认取配置文件中的算法 |
 | `--config FILE` | 否 | JSON 配置 |
 | `--log FILE` | 否 | 运行摘要（JSON，含所有指标） |
+| `--trace FILE` | 否 | 窗口序列 CSV（`elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes`） |
 | `--read-delay-ms N` | 否 | 把收到的记录延迟 N 毫秒再消费，用于模拟慢接收方（覆盖 `transport.consumer_delay_ms`） |
 | `--close-timeout` | 否 | FIN 单次等待时间，默认 0.2 s |
 | `--quiet` | 否 | 不打印摘要，只写 `--log` |
@@ -101,9 +102,12 @@ python scripts/run_matrix.py --matrix configs/matrix.json --out results/raw
 
 # 汇总为 CSV 并打印吞吐量统计
 python scripts/summarize_results.py --input results/raw --output results/tables/summary.csv
+
+# 把每份窗口序列渲染成 SVG 曲线（无第三方依赖）
+python scripts/plot_windows.py --input results/raw --output results/figures
 ```
 
-每次运行都会保存输入文件哈希、随机种子、配置路径、A/B 两端 JSON 摘要和原始 stderr，满足「每项结果有原始数据和可复现命令」的验收要求。
+每次运行都会保存输入文件哈希、随机种子、配置路径、A/B 两端 JSON 摘要、窗口序列 CSV 和原始 stderr，满足「每项结果有原始数据和可复现命令」的验收要求。`--trace FILE` 可以单独指定某个端点的窗口序列输出位置。
 
 ## 5. 目录结构
 
@@ -125,7 +129,7 @@ src/
    ├─ file_transfer.py       双工传输引擎（文件切片/重组/校验）
    └─ application/records.py 应用层记录格式
 configs/                     场景配置（无丢包、1%、5%、乱序、高时延、慢消费者、矩阵）
-scripts/                     文档审计、微基准、场景运行与汇总
+scripts/                     文档审计、微基准、场景运行、汇总与窗口曲线绘图
 tests/unit, tests/integration
 docs/                        设计、协议、算法、测试、贡献说明
 ```
