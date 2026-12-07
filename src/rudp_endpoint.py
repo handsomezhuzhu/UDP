@@ -9,7 +9,7 @@ import socket
 import sys
 import time
 
-from rudp.config import Config, load
+from rudp.config import Config, load, with_ack_delay
 from rudp.connection import Connection
 from rudp.constants import (
     ARQ_GO_BACK_N,
@@ -103,6 +103,15 @@ def main(argv: list[str] | None = None) -> int:
             "(default: transport.consumer_delay_ms from the config)"
         ),
     )
+    parser.add_argument(
+        "--ack-delay-ms",
+        type=int,
+        default=None,
+        help=(
+            "delay standalone ACKs for in-order DATA by up to this long; "
+            "ignored in stop mode (default: timer.ack_delay_ms from the config)"
+        ),
+    )
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 
@@ -123,6 +132,10 @@ def main(argv: list[str] | None = None) -> int:
         config = load(args.config)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         parser.error(f"could not load config: {error}")
+    try:
+        config = with_ack_delay(config, args.ack_delay_ms)
+    except ValueError as error:
+        parser.error(f"invalid --ack-delay-ms: {error}")
     cc = args.cc or config.congestion.algorithm
     options = _options(config, args.mode, cc)
     summaries: list[dict] = []

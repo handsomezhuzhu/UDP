@@ -280,9 +280,31 @@ on_sr_timeout(seq, now):
 
 ### 6.1 ACK 发送策略
 
-V1 使用立即 ACK，先保证逻辑简单。V3 可选延迟 ACK：最多延迟 10 ms，或每收到两个连续 DATA 就发送一次；收到乱序、重复、FIN 或缺口数据时立即 ACK。
+默认 `ack_delay_ms = 0`，每个 DATA 都立即 ACK。`ack_delay_ms > 0` 时接收方启用延迟 ACK（`src/rudp/file_transfer.py` 的 `TransferSession`），状态由三个变量表示：
 
-ACK 不能因为延迟策略丢失。连接空闲且存在 `ack_pending` 时，ACK 定时器到期必须发送独立 ACK。
+- `ack_urgent`：本轮循环必须发出 ACK；
+- `ack_deferred`：已收到但尚未确认的按序 DATA 个数；
+- `ack_deadline`：第一个被推迟的 DATA 最晚的确认时刻（收到时刻 + `ack_delay_ms`）。
+
+可以推迟的只有「按序到达」的 DATA：`receive_next` 恰好前进一个序号，且 SR 处理前后都没有乱序缓存。下列事件一律置 `ack_urgent`，立即确认：
+
+1. 乱序、重复 DATA（前进量为 0），让发送方及时看到重复 ACK 和 SACK；
+2. 填补缺口的 DATA（前进量大于 1）或仍留有乱序缓存的 DATA；
+3. FIN、PROBE；
+4. 接收窗口从 0 恢复或增长超过两个报文的窗口更新。
+
+主循环每一轮按下面的顺序决定 ACK：
+
+```text
+if 本轮发出了自己的 DATA:            # ack_number 已捎带
+    清除 ack_urgent / ack_deferred / ack_deadline
+elif ack_urgent or ack_deferred >= 2 or now >= ack_deadline or 文件已收齐:
+    发送独立 ACK 并清除状态
+```
+
+每次发送 ACK 前先释放到期的 backlog，ACK 通告的是消费后的窗口。按序交付的记录立即写入文件组装器，`FILE_END` 到达时先校验摘要并落盘，之后才可能被确认，因此落盘失败不会被发送方当作交付成功。等待超时 `_next_wait()` 会把 `ack_deadline` 纳入最近截止时间，因此单独到达的 DATA 最多被推迟约 `ack_delay_ms`，ACK 不会因为延迟策略丢失。合并两个 DATA 或计时器到期发出的 ACK 计入 `delayed_acks`；捎带不计入。
+
+两条约束保证延迟 ACK 不破坏可靠性：`ack_delay_ms` 必须小于 `min_rto_ms`，推迟的 ACK 不会触发发送方误超时；停等模式（`--mode stop`）忽略该值，因为窗口只有一个报文，推迟 ACK 只会让每个报文多等 `ack_delay_ms`。双方的 `ack_delay_ms` 可以不同，握手不协商该值。
 
 ### 6.2 三个重复 ACK
 
@@ -292,6 +314,8 @@ ACK 不能因为延迟策略丢失。连接空闲且存在 `ack_pending` 时，A
 2. 调用拥塞控制的快速重传事件。
 3. 清零重复 ACK 计数，等待 ACK 推进。
 4. 同一个 `ack_number` 在没有新进展时不能无限触发快速重传。
+
+只有不携带数据的纯 ACK 才计入重复 ACK：双向传输时同一批 DATA 会捎带完全相同的 `(ack_number, sack_bitmap)`，若也计数，无丢包时就会触发虚假快速重传（与 RFC 5681 的定义一致）。捎带的 ACK 同样携带当前 SACK 位图。
 
 SR 中如果 SACK 已经明确指出更早缺口，优先重传最早未确认且没有被确认的报文。
 
@@ -349,14 +373,17 @@ rwnd = max(receive_capacity - receive_buffer_bytes, 0)
 
 接收端每次发送 ACK 时携带 `rwnd`。应用层消费缓存数据后，如果新窗口大于最近通告窗口的一半，或者从零窗口恢复，发送窗口更新 ACK。
 
-实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 保存已按序交付、但被消费者延迟处理的记录，`_buffered_bytes()` 返回 `backlog_bytes + SR 乱序缓存`，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
+实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 记录已按序交付、但模拟消费者尚未读取的记录的到达时刻和字节数（记录本身已写入文件组装器，backlog 只负责窗口和耗时），每条记录按自身期限释放，backlog 清空前会话不算完成，`_buffered_bytes()` 返回 `backlog_bytes + SR 乱序缓存`，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
 
 窗口更新规则为：
 
 ```text
 if previous_rwnd == 0 and rwnd > 0:          send_window_update()
 elif rwnd - previous_rwnd >= 2 * MSS:        send_window_update()
+elif previous_rwnd < MSS <= rwnd:            send_window_update()
 ```
+
+第三条覆盖接收缓存小于两个报文的情况：窗口从「放不下一个满载报文」恢复到「能放下」时增量可能低于 2 MSS，但发送方此时既不能发送、又因窗口非零而不会探测，不通告就会卡住。
 
 阈值取两个 MSS（本实现为 `2 * max_payload`），避免每消费一条记录就发一个 ACK。窗口更新是普通 ACK，不占序号，也不需要单独定时器。
 
@@ -365,13 +392,14 @@ elif rwnd - previous_rwnd >= 2 * MSS:        send_window_update()
 ### 8.1 零窗口探测
 
 ```text
-if peer_rwnd == 0 and pending_queue is not empty:
+blocked = (peer_rwnd == 0 and (pending or in_flight))        or (pending and not in_flight and peer_rwnd < len(pending[0]))
+if blocked:
     if probe_timer.expired():
         send PROBE | ACK with no payload
         probe_timer.restart()
 ```
 
-探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
+第二个条件覆盖「窗口非零但装不下队首报文、且没有在途数据」：此时不会再有 ACK 返回，若恰好丢失了重新打开窗口的那条窗口更新 ACK，只有探测能恢复。探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
 
 ## 9. 拥塞控制
 

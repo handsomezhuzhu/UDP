@@ -24,9 +24,9 @@
 | --- | --- | --- |
 | V1 必做 | UDP socket、固定报文、CRC32、停等、GBN、累计 ACK、超时重传、接收窗口、慢启动、拥塞避免、双向文件传输 | 已实现并通过测试 |
 | V2 推荐 | Selective Repeat、乱序缓存、SACK 位图、Tahoe/Reno 对比、RTT 自适应、快速重传 | 已实现，SR 与 Tahoe/Reno 可运行 |
-| V3 可选 | 延迟 ACK、ACK 捎带、XOR FEC、更多自动化图表 | ACK 捎带已实现；延迟 ACK 与 XOR FEC 未实现 |
+| V3 可选 | 延迟 ACK、ACK 捎带、XOR FEC、更多自动化图表 | ACK 捎带与延迟 ACK 已实现；XOR FEC 未实现 |
 
-V0.2.0 起，`--mode stop|gbn|sr` 三者都接入真实 UDP 发送路径，`--mode` 与 `--cc` 的全部组合都可以直接运行实验。仍未实现的能力（应用层分片、多连接复用、加密、断点续传、XOR FEC、延迟 ACK）在 [变更日志](../CHANGELOG.md) 和成员贡献中明确列为未来工作，不在实验结果中声称具备。
+V0.2.0 起，`--mode stop|gbn|sr` 三者都接入真实 UDP 发送路径，`--mode` 与 `--cc` 的全部组合都可以直接运行实验。仍未实现的能力（应用层分片、多连接复用、加密、断点续传、XOR FEC）在 [变更日志](../CHANGELOG.md) 和成员贡献中明确列为未来工作，不在实验结果中声称具备。
 
 ## 统一术语
 

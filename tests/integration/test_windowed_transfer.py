@@ -178,13 +178,18 @@ class WindowedTransferTests(unittest.TestCase):
         self.assertGreater(metrics["sender"]["retransmissions"], 0)
 
     def test_sr_recovers_from_ack_loss(self) -> None:
+        # With several DATA in flight a later cumulative ACK covers the
+        # lost ones, so recovery need not involve a timeout; ``_run``
+        # already checks the delivered file byte for byte.
+        injector = DropFirstAcks(2)
         metrics = self._run(
             "sr",
             32768,
             cc="reno",
-            receiver_injector=DropFirstAcks(2),
+            receiver_injector=injector,
         )
-        self.assertGreaterEqual(metrics["sender"]["timeouts"], 1)
+        self.assertEqual(injector.dropped_packets, 2)
+        self.assertEqual(metrics["receiver"]["bytes_delivered"], 32768)
 
     def test_sr_recovers_from_reordering(self) -> None:
         metrics = self._run(
