@@ -10,7 +10,7 @@
 - **命令行 `--ack-delay-ms N`**：覆盖配置文件中的 `timer.ack_delay_ms`，非法值以参数错误退出。
 - **指标**：`summary()` 与 `summarize_results.py` 输出新增 `ack_delay_ms`、`delayed_acks` 两列。
 - **实验**：`configs/delayed-ack.json` 与 `T9-delayed-ack-sr` 场景，与 `T1-loss-1pct-sr` 对照；本机回环下接收方 ACK 数 226 → 134，goodput 无可见差异。
-- **测试**：新增 `tests/integration/test_delayed_ack.py`（8 个用例）及配置、CLI、指标相关用例，测试总数 86 → 109。
+- **测试**：新增 `tests/integration/test_delayed_ack.py`（8 个用例）及配置、CLI、指标相关用例，测试总数 86 → 111。
 
 ### 修复
 
@@ -20,7 +20,8 @@
 - **捎带 ACK 缺少 SACK 位图**：SR 发送 DATA 时现在携带与独立 ACK 相同的当前 SACK 位图，避免对端重传已缓存的报文。
 - **批内报文提前超时**：每个 DATA 以自身实际发送时刻计时；事件循环在运行重传定时器前先处理 socket 中已到达的全部报文（到期的 ACK 逐个发送，不额外合并）。
 - **小接收窗口卡死**：接收循环在发送 ACK 前先消费 backlog，ACK 通告的是消费后的窗口；窗口从「放不下一个报文」恢复到「能放下一个报文」时也主动发送窗口更新（之前增量低于两个报文的阈值时不发送，发送方既不能发也不会探测）。
-- **落盘前确认 `FILE_END`**：收到 `FILE_END` 记录时立即校验并提交文件，再允许确认；提交失败（摘要不符、`os.replace` 出错）时发送方不会认为文件已交付。
+- **落盘前确认 `FILE_END`**：按序交付的记录立即写入文件组装器，`FILE_END` 到达时先校验并提交文件，再允许确认；提交失败（摘要不符、`os.replace` 出错）时发送方不会认为文件已交付。慢消费者只体现在 backlog 的字节与期限上：每条记录按自身期限释放窗口，backlog 清空前会话不算完成，因此慢读耗时和窗口曲线不受影响，也不会因推迟确认 `FILE_END` 引起发送方超时。
+- **窗口更新 ACK 丢失后卡死**：对端窗口非零但装不下队首报文、且没有在途数据时，发送方也会每 1 s 发送 PROBE，丢失一条窗口更新不再导致 `transfer idle timeout`。
 - **顺序双向传输误读下一轮首包**：本轮会话完成后不再继续非阻塞读取，留给下一次 `receive_file()`。
 - **直接构造的 `Config` 绕过校验**：`TransferSession`/`transfer()` 现在总是校验最终生效的 `ack_delay_ms`。
 - `test_sr_recovers_from_ack_loss` 不再断言必然超时：窗口内有多个报文时，后续累计 ACK 会覆盖丢失的 ACK。

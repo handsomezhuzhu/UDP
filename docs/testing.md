@@ -68,7 +68,7 @@
 | I-CLOSE-02 | 同时关闭 | 双端在有限时间内退出并关闭 socket | `test_flow_control.py` |
 | I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | `test_flow_control.py` |
 | I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 或窗口更新恢复 | `test_flow_control.py` |
-| I-LOOP-01 | 接收循环边界 | 接收缓存小于两个报文时不卡死；接收方落盘失败时发送方不能报告成功；顺序双向传输时已完成的会话不读取下一轮的首包 | `test_receive_loop.py` |
+| I-LOOP-01 | 接收循环边界 | 接收缓存小于两个报文时不卡死；窗口更新 ACK 丢失时靠探测恢复；慢消费者期限不因 `FILE_END` 被跳过；接收方落盘失败时发送方不能报告成功；顺序双向传输时已完成的会话不读取下一轮的首包 | `test_receive_loop.py` |
 | I-DACK-01 | 延迟 ACK | 按序 DATA 两两合并确认、ACK 数下降；单个 DATA 在 `ack_delay_ms` 后确认；乱序、1% 丢包和混合配置双向传输哈希一致；停等模式不延迟 | `test_delayed_ack.py` |
 
 上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）也有用例：两侧同时 `close()` 时都收不到自己 FIN 的 ACK，会退化为重试耗尽，测试断言的是「有限时间内结束且两端 socket 都已关闭」，而不是优雅的四次挥手。这一点必须在报告里如实说明，不能声称实现了完整的 TIME-WAIT 流程。

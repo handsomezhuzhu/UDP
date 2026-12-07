@@ -302,7 +302,7 @@ elif ack_urgent or ack_deferred >= 2 or now >= ack_deadline or 文件已收齐:
     发送独立 ACK 并清除状态
 ```
 
-每次发送 ACK 前先把到期的 backlog 交给应用，ACK 通告的是消费后的窗口；`FILE_END` 记录到达时立即校验并落盘，之后才可能被确认。等待超时 `_next_wait()` 会把 `ack_deadline` 纳入最近截止时间，因此单独到达的 DATA 最多被推迟约 `ack_delay_ms`，ACK 不会因为延迟策略丢失。合并两个 DATA 或计时器到期发出的 ACK 计入 `delayed_acks`；捎带不计入。
+每次发送 ACK 前先释放到期的 backlog，ACK 通告的是消费后的窗口。按序交付的记录立即写入文件组装器，`FILE_END` 到达时先校验摘要并落盘，之后才可能被确认，因此落盘失败不会被发送方当作交付成功。等待超时 `_next_wait()` 会把 `ack_deadline` 纳入最近截止时间，因此单独到达的 DATA 最多被推迟约 `ack_delay_ms`，ACK 不会因为延迟策略丢失。合并两个 DATA 或计时器到期发出的 ACK 计入 `delayed_acks`；捎带不计入。
 
 两条约束保证延迟 ACK 不破坏可靠性：`ack_delay_ms` 必须小于 `min_rto_ms`，推迟的 ACK 不会触发发送方误超时；停等模式（`--mode stop`）忽略该值，因为窗口只有一个报文，推迟 ACK 只会让每个报文多等 `ack_delay_ms`。双方的 `ack_delay_ms` 可以不同，握手不协商该值。
 
@@ -373,7 +373,7 @@ rwnd = max(receive_capacity - receive_buffer_bytes, 0)
 
 接收端每次发送 ACK 时携带 `rwnd`。应用层消费缓存数据后，如果新窗口大于最近通告窗口的一半，或者从零窗口恢复，发送窗口更新 ACK。
 
-实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 保存已按序交付、但被消费者延迟处理的记录，`_buffered_bytes()` 返回 `backlog_bytes + SR 乱序缓存`，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
+实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 记录已按序交付、但模拟消费者尚未读取的记录的到达时刻和字节数（记录本身已写入文件组装器，backlog 只负责窗口和耗时），每条记录按自身期限释放，backlog 清空前会话不算完成，`_buffered_bytes()` 返回 `backlog_bytes + SR 乱序缓存`，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
 
 窗口更新规则为：
 
@@ -392,13 +392,14 @@ elif previous_rwnd < MSS <= rwnd:            send_window_update()
 ### 8.1 零窗口探测
 
 ```text
-if peer_rwnd == 0 and pending_queue is not empty:
+blocked = (peer_rwnd == 0 and (pending or in_flight))        or (pending and not in_flight and peer_rwnd < len(pending[0]))
+if blocked:
     if probe_timer.expired():
         send PROBE | ACK with no payload
         probe_timer.restart()
 ```
 
-探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
+第二个条件覆盖「窗口非零但装不下队首报文、且没有在途数据」：此时不会再有 ACK 返回，若恰好丢失了重新打开窗口的那条窗口更新 ACK，只有探测能恢复。探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
 
 ## 9. 拥塞控制
 

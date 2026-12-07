@@ -179,13 +179,6 @@ class InboundStream:
             self.assembler.abort()
 
 
-def _is_file_end(payload: bytes) -> bool:
-    try:
-        return decode_record(payload).kind is RecordKind.FILE_END
-    except RecordError:
-        return False
-
-
 class TransferSession:
     """Drive one connection until the configured directions are complete."""
 
@@ -265,7 +258,10 @@ class TransferSession:
         # count against the receive window, which is what makes the zero
         # window path and the window-update ACK observable in the lab.
         self.consumer_delay = consumer_delay_ms / 1000.0
-        self.backlog: deque[tuple[float, bytes]] = deque()
+        # Simulated slow consumer: (delivered_at, size) of records the
+        # application has not "read" yet. The bytes count against rwnd until
+        # their consumer deadline; the session finishes only once it is empty.
+        self.backlog: deque[tuple[float, int]] = deque()
         self.backlog_bytes = 0
         self.last_advertised_window: int | None = None
         self.window_update_threshold = max(1, 2 * self.payload_limit)
@@ -431,7 +427,7 @@ class TransferSession:
                 self._clear_ack_state()
 
     def _receive_done(self) -> bool:
-        return self.inbound is None or self.inbound.done
+        return self.inbound is None or (self.inbound.done and not self.backlog)
 
     def _send_done(self) -> bool:
         if self.outbound is None:
@@ -455,7 +451,7 @@ class TransferSession:
         return max(0, self.capacity - self._buffered_bytes())
 
     def _drain_backlog(self, now: float, force: bool = False) -> None:
-        """Hand held records to the assembler once the consumer "wakes up".
+        """Release backlog bytes once the simulated consumer "wakes up".
 
         ``force`` is used when the peer sent FIN: no more data can arrive, so
         waiting for the simulated consumer delay would only risk a spurious
@@ -467,10 +463,8 @@ class TransferSession:
         while self.backlog and (
             force or now - self.backlog[0][0] >= self.consumer_delay
         ):
-            _, payload = self.backlog.popleft()
-            self.backlog_bytes -= len(payload)
-            if self.inbound is not None:
-                self.inbound.feed(payload)
+            _, size = self.backlog.popleft()
+            self.backlog_bytes -= size
         self._maybe_send_window_update()
 
     def _maybe_send_window_update(self) -> None:
@@ -504,7 +498,7 @@ class TransferSession:
         deadline = self.sender.next_deadline(self.rtt.rto)
         if deadline is not None:
             deadlines.append(deadline)
-        if self.peer_rwnd == 0 and (self.sender.pending or self.sender.outstanding):
+        if self._needs_probe():
             deadlines.append(self.last_probe + 1.0)
         if self.backlog:
             deadlines.append(self.backlog[0][0] + self.consumer_delay)
@@ -814,16 +808,17 @@ class TransferSession:
                 else:
                     metrics.out_of_order += 1
 
+        # Records reach the file assembler as soon as they are delivered in
+        # order, before any ACK can cover them: FILE_END is verified and the
+        # file committed first, so a failing commit (digest mismatch,
+        # os.replace error) can never look like a delivered file to the
+        # sender. The slow consumer is modelled only by the backlog, which
+        # keeps each record's bytes in rwnd until its own deadline.
         received_at = time.monotonic()
         for payload in delivered:
-            self.backlog.append((received_at, payload))
+            self.inbound.feed(payload)
+            self.backlog.append((received_at, len(payload)))
             self.backlog_bytes += len(payload)
-        if any(_is_file_end(payload) for payload in delivered):
-            # The final record is verified and committed to disk before
-            # anything can acknowledge it. Otherwise a failing commit
-            # (digest mismatch, os.replace error) would leave the sender
-            # believing the whole file was delivered.
-            self._drain_backlog(received_at, force=True)
         if metrics is not None:
             metrics.observe_rwnd(self._advertised_window())
         self._record_receive_window_sample()
@@ -856,12 +851,24 @@ class TransferSession:
 
     # -- timers ----------------------------------------------------------
 
+    def _needs_probe(self) -> bool:
+        """Whether the sender is blocked by the peer window and must probe.
+
+        Besides a zero window, a window too small for the next packet with
+        nothing in flight is also a dead end: no ACK is coming back, so if
+        the window update that reopens it is lost, only a probe recovers.
+        """
+
+        if self.peer_rwnd == 0:
+            return bool(self.sender.pending or self.sender.outstanding)
+        return bool(
+            self.sender.pending
+            and not self.sender.outstanding
+            and self.peer_rwnd < len(self.sender.pending[0])
+        )
+
     def _on_timers(self, now: float) -> None:
-        if (
-            self.peer_rwnd == 0
-            and (self.sender.pending or self.sender.outstanding)
-            and now - self.last_probe >= 1.0
-        ):
+        if self._needs_probe() and now - self.last_probe >= 1.0:
             self.connection._send(
                 Packet(
                     flags=FLAG_PROBE | FLAG_ACK,
