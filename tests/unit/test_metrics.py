@@ -25,6 +25,18 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(summary["rtt_avg_ms"], 200)
         self.assertEqual(summary["rtt_samples"], 2)
 
+    def test_summary_reports_delayed_ack_fields(self) -> None:
+        metrics = TransferMetrics(role="B", mode="sr", cc="reno")
+        summary = metrics.summary()
+        self.assertEqual(summary["ack_delay_ms"], 0)
+        self.assertEqual(summary["delayed_acks"], 0)
+
+        metrics.ack_delay_ms = 10
+        metrics.delayed_acks = 3
+        summary = metrics.summary()
+        self.assertEqual(summary["ack_delay_ms"], 10)
+        self.assertEqual(summary["delayed_acks"], 3)
+
     def test_write_json_is_utf8_and_serializable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "nested" / "summary.json"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 
@@ -56,6 +56,19 @@ class Config:
     fault_injection: FaultInjectionConfig = FaultInjectionConfig()
 
 
+MAX_ACK_DELAY_MS = 500
+
+
+def with_ack_delay(config: Config, ack_delay_ms: int | None) -> Config:
+    """Return ``config`` with ``timer.ack_delay_ms`` overridden and validated."""
+
+    if ack_delay_ms is None:
+        return config
+    return _validate(
+        replace(config, timer=replace(config.timer, ack_delay_ms=ack_delay_ms))
+    )
+
+
 def _section(data: dict, name: str) -> dict:
     value = data.get(name, {})
     if not isinstance(value, dict):
@@ -84,8 +97,12 @@ def _validate(config: Config) -> Config:
         <= config.timer.max_rto_ms
     ):
         raise ValueError("RTO values must satisfy 0 < min <= initial <= max")
-    if config.timer.ack_delay_ms < 0:
-        raise ValueError("ack_delay_ms cannot be negative")
+    if not 0 <= config.timer.ack_delay_ms <= MAX_ACK_DELAY_MS:
+        raise ValueError(f"ack_delay_ms must be between 0 and {MAX_ACK_DELAY_MS}")
+    if config.timer.ack_delay_ms >= config.timer.min_rto_ms:
+        # A receiver that may hold an ACK as long as the sender's shortest
+        # RTO would cause spurious retransmissions by design.
+        raise ValueError("ack_delay_ms must be smaller than min_rto_ms")
     if config.timer.time_wait_ms < 0:
         raise ValueError("time_wait_ms cannot be negative")
     if not 0 <= config.timer.linger_ms <= 60000:

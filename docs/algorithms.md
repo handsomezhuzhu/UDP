@@ -280,9 +280,31 @@ on_sr_timeout(seq, now):
 
 ### 6.1 ACK 发送策略
 
-V1 使用立即 ACK，先保证逻辑简单。V3 可选延迟 ACK：最多延迟 10 ms，或每收到两个连续 DATA 就发送一次；收到乱序、重复、FIN 或缺口数据时立即 ACK。
+默认 `ack_delay_ms = 0`，每个 DATA 都立即 ACK。`ack_delay_ms > 0` 时接收方启用延迟 ACK（`src/rudp/file_transfer.py` 的 `TransferSession`），状态由三个变量表示：
 
-ACK 不能因为延迟策略丢失。连接空闲且存在 `ack_pending` 时，ACK 定时器到期必须发送独立 ACK。
+- `ack_urgent`：本轮循环必须发出 ACK；
+- `ack_deferred`：已收到但尚未确认的按序 DATA 个数；
+- `ack_deadline`：第一个被推迟的 DATA 最晚的确认时刻（收到时刻 + `ack_delay_ms`）。
+
+可以推迟的只有「按序到达」的 DATA：`receive_next` 恰好前进一个序号，且 SR 处理前后都没有乱序缓存。下列事件一律置 `ack_urgent`，立即确认：
+
+1. 乱序、重复 DATA（前进量为 0），让发送方及时看到重复 ACK 和 SACK；
+2. 填补缺口的 DATA（前进量大于 1）或仍留有乱序缓存的 DATA；
+3. FIN、PROBE；
+4. 接收窗口从 0 恢复或增长超过两个报文的窗口更新。
+
+主循环每一轮按下面的顺序决定 ACK：
+
+```text
+if 本轮发出了自己的 DATA:            # ack_number 已捎带
+    清除 ack_urgent / ack_deferred / ack_deadline
+elif ack_urgent or ack_deferred >= 2 or now >= ack_deadline or 文件已收齐:
+    发送独立 ACK 并清除状态
+```
+
+等待超时 `_next_wait()` 会把 `ack_deadline` 纳入最近截止时间，因此单独到达的 DATA 最多被推迟约 `ack_delay_ms`，ACK 不会因为延迟策略丢失。合并两个 DATA 或计时器到期发出的 ACK 计入 `delayed_acks`；捎带不计入。
+
+两条约束保证延迟 ACK 不破坏可靠性：`ack_delay_ms` 必须小于 `min_rto_ms`，推迟的 ACK 不会触发发送方误超时；停等模式（`--mode stop`）忽略该值，因为窗口只有一个报文，推迟 ACK 只会让每个报文多等 `ack_delay_ms`。双方的 `ack_delay_ms` 可以不同，握手不协商该值。
 
 ### 6.2 三个重复 ACK
 

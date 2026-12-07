@@ -37,7 +37,7 @@ from .application.records import (
 from .arq.go_back_n import GoBackNReceiver, GoBackNSender
 from .arq.selective_repeat import SelectiveRepeatReceiver, SelectiveRepeatSender
 from .congestion_control import CongestionAlgorithm, CongestionController
-from .config import Config
+from .config import Config, with_ack_delay
 from .connection import Connection
 from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST
 from .metrics import TransferMetrics
@@ -191,6 +191,7 @@ class TransferSession:
         send_metrics: TransferMetrics | None = None,
         receive_metrics: TransferMetrics | None = None,
         consumer_delay_ms: int | None = None,
+        ack_delay_ms: int | None = None,
     ) -> None:
         if mode not in SUPPORTED_MODES:
             raise ValueError("mode must be stop, gbn or sr")
@@ -198,6 +199,7 @@ class TransferSession:
             consumer_delay_ms = config.transport.consumer_delay_ms
         if not 0 <= consumer_delay_ms <= 60000:
             raise ValueError("consumer_delay_ms must be between 0 and 60000")
+        config = with_ack_delay(config, ack_delay_ms)
         self.connection = connection
         self.config = config
         self.mode = mode
@@ -232,7 +234,19 @@ class TransferSession:
         self.inbound: InboundStream | None = None
         self.send_metrics = send_metrics
         self.receive_metrics = receive_metrics
-        self.ack_pending = False
+        # ACK timing. ``ack_urgent`` must be answered in this loop iteration
+        # (out-of-order, duplicate or gap-filling DATA, FIN, PROBE, window
+        # update). In-order DATA only bumps ``ack_deferred`` when delayed ACK
+        # is enabled: the ACK goes out on the second such packet, when the
+        # oldest one has waited ``effective_ack_delay``, or piggybacked on
+        # our own DATA, whichever comes first. Stop-and-wait never delays:
+        # with one packet in flight there is nothing to coalesce.
+        self.effective_ack_delay = (
+            0.0 if mode == "stop" else config.timer.ack_delay_ms / 1000.0
+        )
+        self.ack_urgent = False
+        self.ack_deferred = 0
+        self.ack_deadline: float | None = None
         self.peer_fin = False
         self.last_progress = time.monotonic()
         self.last_probe = 0.0
@@ -307,6 +321,7 @@ class TransferSession:
             )
         self.receive_metrics.mode = self.mode
         self.receive_metrics.cc = self.cc_name
+        self.receive_metrics.ack_delay_ms = round(self.effective_ack_delay * 1000)
         self.receive_metrics.started_at = time.monotonic()
         return self.receive_metrics
 
@@ -321,10 +336,10 @@ class TransferSession:
                 now = time.monotonic()
                 self._drain_backlog(now)
                 if self._flush_new_data(now):
-                    self.ack_pending = False
-                if self.ack_pending:
-                    self._send_ack()
-                    self.ack_pending = False
+                    # Our DATA carried ack_number, so any pending ACK rode on it.
+                    self._clear_ack_state()
+                elif self._ack_due(now):
+                    self._send_pending_ack(now)
                 if self._finished():
                     if self.inbound is not None and not self.peer_fin:
                         self._linger()
@@ -377,17 +392,18 @@ class TransferSession:
                 continue
             if packet.flags & FLAG_RST:
                 return
+            # Every packet here is a retransmission or the peer's FIN, so
+            # it is acknowledged immediately regardless of ack_delay_ms.
             if packet.flags & FLAG_FIN:
                 if packet.sequence_number == self.connection.receive_next:
                     self.connection.receive_next = add(self.connection.receive_next)
                 self.peer_fin = True
                 self._drain_backlog(time.monotonic(), force=True)
-                self.ack_pending = True
-            elif packet.flags & FLAG_DATA:
-                self.ack_pending = True
-            if self.ack_pending:
                 self._send_ack()
-                self.ack_pending = False
+                self._clear_ack_state()
+            elif packet.flags & FLAG_DATA:
+                self._send_ack()
+                self._clear_ack_state()
 
     def _receive_done(self) -> bool:
         return self.inbound is None or self.inbound.done
@@ -448,7 +464,7 @@ class TransferSession:
         if window <= previous:
             return
         if previous == 0 or window - previous >= self.window_update_threshold:
-            self.ack_pending = True
+            self.ack_urgent = True
         self.last_advertised_window = window
 
     def _next_wait(self, now: float) -> float:
@@ -460,6 +476,8 @@ class TransferSession:
             deadlines.append(self.last_probe + 1.0)
         if self.backlog:
             deadlines.append(self.backlog[0][0] + self.consumer_delay)
+        if self.ack_deadline is not None:
+            deadlines.append(self.ack_deadline)
         wait = 0.2 if not deadlines else max(0.0, min(min(deadlines) - now, 0.5))
         injector = self.connection.fault_injector
         if injector is not None and getattr(injector, "has_held_datagram", False):
@@ -533,9 +551,43 @@ class TransferSession:
         if self.receive_metrics is not None:
             self.receive_metrics.ack_packets_sent += 1
 
+    def _clear_ack_state(self) -> None:
+        self.ack_urgent = False
+        self.ack_deferred = 0
+        self.ack_deadline = None
+
+    def _ack_due(self, now: float) -> bool:
+        if self.ack_urgent:
+            return True
+        if not self.ack_deferred:
+            return False
+        # Once the file is complete nothing else will arrive to coalesce
+        # with, and holding the last ACK would only cost the sender an RTO.
+        return (
+            self.ack_deferred >= 2
+            or (self.ack_deadline is not None and now >= self.ack_deadline)
+            or self._receive_done()
+        )
+
+    def _send_pending_ack(self, now: float) -> None:
+        coalesced = self.ack_deferred >= 2
+        timed_out = (
+            not self.ack_urgent
+            and self.ack_deadline is not None
+            and now >= self.ack_deadline
+        )
+        if (coalesced or timed_out) and self.receive_metrics is not None:
+            self.receive_metrics.delayed_acks += 1
+        self._send_ack()
+        self._clear_ack_state()
+
     def _flush_new_data(self, now: float) -> bool:
+        # Keep up to one window of payloads queued so a single loop
+        # iteration can fill the whole send window. Queueing only when
+        # ``pending`` was empty limited each iteration to one new DATA,
+        # which made the window ACK-clocked one packet at a time.
         while (
-            not self.sender.pending
+            len(self.sender.pending) < self.sender.window_packets
             and self.outbound is not None
             and not self.outbound.finished
         ):
@@ -600,7 +652,7 @@ class TransferSession:
 
         progressed = False
         if packet.flags & FLAG_PROBE:
-            self.ack_pending = True
+            self.ack_urgent = True
             progressed = True
         if packet.flags & FLAG_ACK:
             progressed |= self._on_ack(packet, now)
@@ -609,13 +661,12 @@ class TransferSession:
                 self.connection.receive_next = add(self.connection.receive_next)
             self.peer_fin = True
             self._drain_backlog(now, force=True)
-            self.ack_pending = True
+            self.ack_urgent = True
             progressed = True
         if packet.flags & FLAG_DATA:
             if self.inbound is None:
                 raise TransferError("received file data but no output file is configured")
-            progressed |= self._on_data(packet)
-            self.ack_pending = True
+            progressed |= self._on_data(packet, now)
         return progressed
 
     def _on_ack(self, packet: Packet, now: float) -> bool:
@@ -679,9 +730,14 @@ class TransferSession:
         self.connection.send_next = self.sender.send_next
         return True
 
-    def _on_data(self, packet: Packet) -> bool:
+    def _on_data(self, packet: Packet, now: float) -> bool:
         assert self.inbound is not None
         expected_before = self.connection.receive_next
+        sr_buffered_before = (
+            self.receiver.buffered_bytes
+            if isinstance(self.receiver, SelectiveRepeatReceiver)
+            else 0
+        )
         delivered: list[bytes] = []
         if self.mode == "sr":
             assert isinstance(self.receiver, SelectiveRepeatReceiver)
@@ -692,6 +748,7 @@ class TransferSession:
             if payload is not None:
                 delivered = [payload]
         self.connection.receive_next = self.receiver.receive_next
+        self._schedule_data_ack(len(delivered), sr_buffered_before, now)
 
         metrics = self.receive_metrics
         if metrics is not None:
@@ -715,6 +772,31 @@ class TransferSession:
             metrics.observe_rwnd(self._advertised_window())
         self._record_receive_window_sample()
         return bool(delivered)
+
+    def _schedule_data_ack(
+        self, advanced: int, sr_buffered_before: int, now: float
+    ) -> None:
+        """Decide whether the ACK for a DATA packet may wait.
+
+        Only a packet that advanced ``rcv_nxt`` by exactly one with no
+        out-of-order data buffered before or after may be delayed. Anything
+        else (out-of-order, duplicate, filling a gap) is acknowledged now so
+        the sender sees duplicate ACKs and SACK changes as early as it would
+        without delayed ACK.
+        """
+
+        sr_buffered_after = (
+            self.receiver.buffered_bytes
+            if isinstance(self.receiver, SelectiveRepeatReceiver)
+            else 0
+        )
+        in_order = advanced == 1 and sr_buffered_before == 0 and sr_buffered_after == 0
+        if self.effective_ack_delay <= 0 or not in_order:
+            self.ack_urgent = True
+            return
+        self.ack_deferred += 1
+        if self.ack_deadline is None:
+            self.ack_deadline = now + self.effective_ack_delay
 
     # -- timers ----------------------------------------------------------
 
@@ -840,6 +922,7 @@ def transfer(
     send_metrics: TransferMetrics | None = None,
     receive_metrics: TransferMetrics | None = None,
     consumer_delay_ms: int | None = None,
+    ack_delay_ms: int | None = None,
     timeout: float | None = None,
 ) -> tuple[TransferMetrics | None, TransferMetrics | None]:
     """Run an optional send and an optional receive direction concurrently.
@@ -857,6 +940,7 @@ def transfer(
         send_metrics=send_metrics,
         receive_metrics=receive_metrics,
         consumer_delay_ms=consumer_delay_ms,
+        ack_delay_ms=ack_delay_ms,
     )
     if send_path is not None:
         session.send_file(send_path)

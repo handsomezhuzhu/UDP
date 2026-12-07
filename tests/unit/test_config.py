@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from rudp.config import load
+from rudp.config import Config, load, with_ack_delay
 
 
 class ConfigTests(unittest.TestCase):
@@ -51,6 +51,33 @@ class ConfigTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 load(path)
+
+    def _load_timer(self, timer: dict) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps({"timer": timer}), encoding="utf-8")
+            load(path)
+
+    def test_rejects_ack_delay_above_limit(self) -> None:
+        with self.assertRaisesRegex(ValueError, "ack_delay_ms must be between"):
+            self._load_timer({"ack_delay_ms": 600, "min_rto_ms": 1000})
+
+    def test_rejects_ack_delay_not_below_min_rto(self) -> None:
+        with self.assertRaisesRegex(ValueError, "smaller than min_rto_ms"):
+            self._load_timer({"ack_delay_ms": 200, "min_rto_ms": 200})
+
+    def test_rejects_negative_ack_delay(self) -> None:
+        with self.assertRaises(ValueError):
+            self._load_timer({"ack_delay_ms": -1})
+
+    def test_accepts_ack_delay_below_min_rto(self) -> None:
+        self._load_timer({"ack_delay_ms": 10, "min_rto_ms": 200})
+
+    def test_ack_delay_override_is_validated(self) -> None:
+        self.assertEqual(with_ack_delay(Config(), 10).timer.ack_delay_ms, 10)
+        self.assertIs(with_ack_delay(Config(), None).timer, Config().timer)
+        with self.assertRaises(ValueError):
+            with_ack_delay(Config(), 200)
 
     def test_accepts_utf8_bom_from_windows_editors(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -2,7 +2,23 @@
 
 本文件记录项目的版本演进。协议语义相关变更必须同时修改 `docs/` 与测试。
 
-## v0.4.1（当前版本）
+## v0.5.0（当前版本）
+
+### 新增
+
+- **延迟 ACK**：`timer.ack_delay_ms > 0` 时接收方对按序 DATA 推迟独立 ACK，每两个按序 DATA 至少确认一次，单个 DATA 最多等待 `ack_delay_ms`；乱序、重复、填补缺口、FIN、PROBE 和窗口更新仍立即确认，能捎带时不单独发送。停等模式忽略该值（见 `docs/algorithms.md` 6.1 节）。
+- **命令行 `--ack-delay-ms N`**：覆盖配置文件中的 `timer.ack_delay_ms`，非法值以参数错误退出。
+- **指标**：`summary()` 与 `summarize_results.py` 输出新增 `ack_delay_ms`、`delayed_acks` 两列。
+- **实验**：`configs/delayed-ack.json` 与 `T9-delayed-ack-sr` 场景，与 `T1-loss-1pct-sr` 对照；本机回环下接收方 ACK 数 226 → 134，goodput 无可见差异。
+- **测试**：新增 `tests/integration/test_delayed_ack.py`（8 个用例）及配置、CLI、指标相关用例，测试总数 86 → 101。
+
+### 修复
+
+- `timer.ack_delay_ms` 之前被读入配置却从未使用，现在真正生效，并校验 `[0, 500]` 且小于 `min_rto_ms`。
+- **发送窗口无法填满**：`_flush_new_data` 之前只在 `pending` 为空时才取下一条记录，每轮循环最多发出一个新 DATA，GBN/SR 实际上近似每 RTT 一个报文的 ACK 时钟。现在预先排队最多一个窗口的报文，窗口可以一次填满。此前版本的吞吐量实验结果应在新版本上重新测量。
+- `test_sr_recovers_from_ack_loss` 不再断言必然超时：窗口内有多个报文时，后续累计 ACK 会覆盖丢失的 ACK。
+
+## v0.4.1
 
 ### 新增
 

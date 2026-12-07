@@ -4,9 +4,9 @@
 
 项目不使用 TCP、QUIC 或任何第三方可靠传输库，也不通过函数调用或共享内存模拟网络传输；所有可靠性逻辑都运行在真实 UDP 数据报之上。
 
-- 当前版本：`0.2.0`
+- 当前版本：`0.5.0`
 - 语言与依赖：Python 3.10+，只使用标准库
-- 测试：86 个单元/集成测试，全部基于真实回环 UDP socket
+- 测试：101 个单元/集成测试，全部基于真实回环 UDP socket
 - 文档：[技术文档索引](docs/README.md)、[变更日志](CHANGELOG.md)
 
 ## 1. 功能一览
@@ -73,6 +73,7 @@ python -m rudp_endpoint --role A --bind 0.0.0.0:9001 --peer 127.0.0.1:9002 `
 | `--log FILE` | 否 | 运行摘要（JSON，含所有指标） |
 | `--trace FILE` | 否 | 窗口序列 CSV（`elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes`） |
 | `--read-delay-ms N` | 否 | 把收到的记录延迟 N 毫秒再消费，用于模拟慢接收方（覆盖 `transport.consumer_delay_ms`） |
+| `--ack-delay-ms N` | 否 | 延迟 ACK：按序 DATA 的独立 ACK 最多推迟 N 毫秒，每两个 DATA 至少确认一次；取值 `[0, 500]` 且小于 `min_rto_ms`，停等模式忽略（覆盖 `timer.ack_delay_ms`） |
 | `--close-timeout` | 否 | FIN 单次等待时间，默认 0.2 s |
 | `--quiet` | 否 | 不打印摘要，只写 `--log` |
 
@@ -86,7 +87,7 @@ python -m unittest discover -s tests/unit -v
 python -m unittest discover -s tests/integration -v
 ```
 
-集成测试全部启动真实 UDP socket 和真实的 A/B 子进程：握手、停等、GBN、SR、丢包/ACK 丢失恢复、乱序恢复、空文件、顺序双向、同时双向、收尾 ACK 丢失重传、慢消费者下的窗口收缩与窗口更新、零窗口探测、FIN 丢失重传，以及命令行入口的端到端用例。
+集成测试全部启动真实 UDP socket 和真实的 A/B 子进程：握手、停等、GBN、SR、丢包/ACK 丢失恢复、乱序恢复、空文件、顺序双向、同时双向、收尾 ACK 丢失重传、慢消费者下的窗口收缩与窗口更新、零窗口探测、FIN 丢失重传、延迟 ACK（合并确认、定时器到期、停等例外、混合配置双向），以及命令行入口的端到端用例。
 
 ## 4. 实验
 

@@ -34,6 +34,8 @@ COLUMNS = [
     "data_packets_received",
     "ack_packets_sent",
     "ack_packets_received",
+    "ack_delay_ms",
+    "delayed_acks",
     "retransmissions",
     "fast_retransmits",
     "timeouts",

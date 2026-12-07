@@ -1,0 +1,47 @@
+schema: spec-driven
+
+context: |
+  Course assignment (计算机网络 选题 3): reliable transport built on real UDP sockets.
+  No TCP/QUIC, no third-party reliability libraries, no in-process simulation of the network.
+  Python 3.10+, standard library only (no new dependencies, including for plotting).
+  Any change to protocol semantics must update docs/ and tests in the same change, and add a CHANGELOG.md entry.
+  Features not implemented must never be claimed in docs or experiment results.
+  Write all artifacts in Chinese, matching the existing docs/.
+
+rules:
+  proposal:
+    - State which experiment or metric demonstrates the change
+    - State what is out of scope
+  tasks:
+    - Include doc, test and CHANGELOG updates as explicit tasks
+
+# Project context (optional)
+# Add only constraints that should guide OpenSpec artifacts and workflows.
+# Include constraints an agent cannot infer by reading the code.
+# Keep general project documentation and discoverable codebase facts out.
+# Example:
+#   context: |
+#     Designs and tasks must cover Windows, macOS, and Linux
+#     Write all artifacts in Spanish
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

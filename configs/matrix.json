@@ -9,6 +9,7 @@
     {"name": "T4-reorder-sr", "config": "configs/reorder-10pct.json", "mode": "sr", "cc": "reno", "size": 262144},
     {"name": "T3-high-delay", "config": "configs/high-delay.json", "mode": "sr", "cc": "reno", "size": 131072},
     {"name": "T8-duplex", "config": "configs/loss-1pct.json", "mode": "sr", "cc": "reno", "size": 131072, "duplex": true},
+    {"name": "T9-delayed-ack-sr", "config": "configs/delayed-ack.json", "mode": "sr", "cc": "reno", "size": 262144},
     {"name": "T7-slow-consumer", "config": "configs/slow-consumer.json", "mode": "sr", "cc": "reno", "size": 65536}
   ],
   "repetitions": 3
