@@ -355,8 +355,18 @@ class TransferSession:
                 packet = self._receive(self._next_wait(now))
                 if packet is None:
                     self._flush_held_datagram()
-                if packet is not None and self._on_packet(packet, time.monotonic()):
-                    self.last_progress = time.monotonic()
+                # Handle everything already queued on the socket before the
+                # retransmission timers run. After a long send batch several
+                # ACKs may be waiting; checking timers after only the first
+                # one would retransmit packets that are already acknowledged.
+                # ACKs that become due are sent per packet, so draining does
+                # not coalesce ACKs beyond what ack_delay_ms allows.
+                while packet is not None:
+                    if self._on_packet(packet, time.monotonic()):
+                        self.last_progress = time.monotonic()
+                    if self._ack_due(time.monotonic()):
+                        self._send_pending_ack(time.monotonic())
+                    packet = self._receive(0.0)
                 self._on_timers(time.monotonic())
         finally:
             self._flush_held_datagram()
@@ -530,12 +540,13 @@ class TransferSession:
             self.send_metrics.data_packets_sent += 1
             self.send_metrics.bytes_sent += len(packet.payload)
 
+    def _sack_bitmap(self) -> int:
+        if isinstance(self.receiver, SelectiveRepeatReceiver):
+            return self.receiver.sack_bitmap()
+        return 0
+
     def _send_ack(self) -> None:
-        sack_bitmap = (
-            self.receiver.sack_bitmap()
-            if isinstance(self.receiver, SelectiveRepeatReceiver)
-            else 0
-        )
+        sack_bitmap = self._sack_bitmap()
         window = self._advertised_window()
         self.connection._send(
             Packet(
@@ -611,10 +622,21 @@ class TransferSession:
             now,
             ack_number=self.connection.receive_next,
             receive_window=self._advertised_window(),
+            # The piggybacked ACK must carry the same SACK information as a
+            # standalone ACK, because sending DATA clears the pending ACK.
+            sack_bitmap=self._sack_bitmap(),
             max_bytes=budget,
         )
         for packet in packets:
             self._transmit(packet)
+            # Time each packet from its own send, not from the start of the
+            # batch: a slow send path (e.g. injected per-packet delay) would
+            # otherwise make later packets in the batch time out early.
+            sent_at = time.monotonic()
+            segment = self.sender.outstanding.get(packet.sequence_number)
+            if segment is not None:
+                segment.first_sent_at = sent_at
+                segment.last_sent_at = sent_at
         self.connection.send_next = self.sender.send_next
         self._record_window_sample()
         return bool(packets)
@@ -698,6 +720,12 @@ class TransferSession:
         acked_bytes = self.sender.last_acked_bytes
         self.connection.send_next = self.sender.send_next
         if acked_bytes <= 0:
+            if packet.flags & FLAG_DATA:
+                # Every DATA in one of the peer's batches carries the same
+                # piggybacked (ack, sack). Like TCP (RFC 5681), only pure
+                # ACKs count as duplicates; otherwise a loss-free duplex
+                # transfer triggers spurious fast retransmits.
+                return False
             signature = (packet.ack_number, packet.sack_bitmap)
             if signature == self.last_ack_signature:
                 self.duplicate_acks += 1

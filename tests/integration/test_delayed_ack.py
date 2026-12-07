@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 import tempfile
 import threading
+import time
 import unittest
 
 from rudp.config import (
@@ -17,15 +18,17 @@ from rudp.config import (
 )
 from rudp.connection import Connection
 from rudp.constants import (
+    FLAG_ACK,
     ARQ_GO_BACK_N,
     ARQ_SELECTIVE_REPEAT,
     ARQ_STOP_AND_WAIT,
     FLAG_DATA,
 )
 from rudp.fault_injector import FaultInjector
-from rudp.file_transfer import transfer
+from rudp.file_transfer import TransferSession, transfer
 from rudp.options import NegotiatedOptions
-from rudp.packet import decode
+from rudp.packet import Packet, decode
+from rudp.sequence import add
 
 ARQ = {"stop": ARQ_STOP_AND_WAIT, "gbn": ARQ_GO_BACK_N, "sr": ARQ_SELECTIVE_REPEAT}
 
@@ -97,7 +100,8 @@ class DelayedAckTests(unittest.TestCase):
         """A sends ``a_size`` bytes to B; with ``b_size`` B also sends to A.
 
         Both directions run in one ``transfer`` call per side. Returns the
-        receive-direction summaries keyed ``"b"`` (A to B) and ``"a"``.
+        receive-direction summaries keyed ``"b"`` (A to B) and ``"a"``, and
+        the send-direction summaries keyed ``"a_send"`` and ``"b_send"``.
         """
 
         config = config or make_config()
@@ -121,7 +125,7 @@ class DelayedAckTests(unittest.TestCase):
             def side_b() -> None:
                 try:
                     b.accept(options=options, retries=60, timeout=0.08)
-                    _, received = transfer(
+                    sent, received = transfer(
                         b,
                         config,
                         mode,
@@ -132,6 +136,8 @@ class DelayedAckTests(unittest.TestCase):
                     )
                     if received is not None:
                         results["b"] = received.summary()
+                    if sent is not None:
+                        results["b_send"] = sent.summary()
                 except BaseException as error:  # noqa: BLE001 - asserted below
                     errors.append(error)
 
@@ -141,7 +147,7 @@ class DelayedAckTests(unittest.TestCase):
                 a.connect(b_sock.getsockname(), options=options, retries=60, timeout=0.08)
                 if a_injector is not None:
                     a.fault_injector = a_injector
-                _, received = transfer(
+                sent, received = transfer(
                     a,
                     config,
                     mode,
@@ -153,6 +159,8 @@ class DelayedAckTests(unittest.TestCase):
                 )
                 if received is not None:
                     results["a"] = received.summary()
+                if sent is not None:
+                    results["a_send"] = sent.summary()
                 thread.join(timeout=20)
                 self.assertFalse(thread.is_alive(), "side B did not finish")
                 self.assertEqual(errors, [])
@@ -230,6 +238,82 @@ class DelayedAckTests(unittest.TestCase):
         self.assertEqual(results["a"]["ack_delay_ms"], 0)
         self.assertEqual(results["a"]["delayed_acks"], 0)
 
+
+    def test_loss_free_duplex_has_no_spurious_fast_retransmit(self) -> None:
+        # Every DATA in a batch piggybacks the same (ack, sack); those must
+        # not be counted as duplicate ACKs (PR #7 review, P1).
+        for mode in ("gbn", "sr"):
+            with self.subTest(mode=mode):
+                results = self._run(mode, a_size=65536, b_size=65536)
+                self.assertEqual(results["a_send"]["fast_retransmits"], 0)
+                self.assertEqual(results["b_send"]["fast_retransmits"], 0)
+
+    def test_batch_packets_are_timed_from_their_own_send(self) -> None:
+        # A synchronous 25 ms per-packet send delay makes a batch take
+        # longer than the fixed 80 ms RTO; packets must not time out just
+        # because they were stamped with the batch start (PR #7 review).
+        config = make_config()
+        config = dataclasses.replace(
+            config,
+            timer=dataclasses.replace(
+                config.timer, initial_rto_ms=80, min_rto_ms=80, max_rto_ms=80
+            ),
+        )
+        slow = FaultInjector(
+            dataclasses.replace(config.fault_injection, enabled=True, seed=1, delay_ms=25)
+        )
+        results = self._run("sr", a_size=8192, config=config, a_injector=slow)
+        self.assertEqual(results["a_send"]["timeouts"], 0)
+        self.assertEqual(results["a_send"]["retransmissions"], 0)
+
+
+class PiggybackSackTests(unittest.TestCase):
+    def test_piggybacked_ack_carries_the_sack_bitmap(self) -> None:
+        # Receiver expects n, has buffered n+1 and sends its own DATA: the
+        # piggybacked ACK must report n+1 in the SACK bitmap (PR #7 review).
+        config = make_config()
+        options = make_options(config, "sr")
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "b.bin"
+            source.write_bytes(payload(4096))
+            a_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            b_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            a_sock.bind(("127.0.0.1", 0))
+            b_sock.bind(("127.0.0.1", 0))
+            try:
+                a, b = Connection(a_sock), Connection(b_sock)
+                thread = threading.Thread(
+                    target=b.accept, kwargs={"options": options, "retries": 60, "timeout": 0.08}
+                )
+                thread.start()
+                a.connect(b_sock.getsockname(), options=options, retries=60, timeout=0.08)
+                thread.join(timeout=5)
+                session = TransferSession(b, config, "sr", "reno")
+                session.send_file(source)
+                session.receive_file(Path(directory) / "unused.bin")
+                expected = b.receive_next
+                session._on_data(
+                    Packet(
+                        flags=FLAG_DATA | FLAG_ACK,
+                        connection_id=b.connection_id,
+                        sequence_number=add(expected),
+                        ack_number=b.send_next,
+                        receive_window=16384,
+                        payload=b"x" * 16,
+                    ),
+                    time.monotonic(),
+                )
+                self.assertTrue(session._flush_new_data(time.monotonic()))
+                a_sock.settimeout(1.0)
+                packet = decode(a_sock.recvfrom(2048)[0])
+                self.assertTrue(packet.flags & FLAG_DATA)
+                self.assertEqual(packet.ack_number, expected)
+                self.assertEqual(packet.sack_bitmap, 1)
+                session.outbound._records.close()
+                session.inbound.abort()
+            finally:
+                a_sock.close()
+                b_sock.close()
 
 if __name__ == "__main__":
     unittest.main()

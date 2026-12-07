@@ -161,7 +161,7 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 | `T9-delayed-ack-sr` | `configs/delayed-ack.json` | SR / Reno | 256 KiB | 与 `T1-loss-1pct-sr` 相同，只把 `ack_delay_ms` 设为 10，对照延迟 ACK |
 | `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB | 接收方每 100 ms 才消费一批数据，接收缓存 4 KiB |
 
-`T9-delayed-ack-sr` 与 `T1-loss-1pct-sr` 的一次本机回环对照（各 3 次，种子相同）：接收方独立 ACK 从 226 个降到 134 个（约 −41%，其中 91 个为合并或定时器到期发出），两组都是 2 次超时重传，goodput 均值都约 0.61 MB/s，没有可见差异。回环链路 RTT 很小，吞吐量主要受 200 ms 最小 RTO 的两次超时限制，因此该实验只说明 ACK 开销下降，不能据此声称延迟 ACK 提升吞吐量。
+`T9-delayed-ack-sr` 与 `T1-loss-1pct-sr` 的一次本机回环对照（各 3 次，种子相同）：接收方独立 ACK 从约 241 个降到 148 个（约 −39%，其中 87–88 个为合并或定时器到期发出），两组都是 2 次超时重传，goodput 均值都约 0.61 MB/s，没有可见差异。回环链路 RTT 很小，吞吐量主要受 200 ms 最小 RTO 的两次超时限制，因此该实验只说明 ACK 开销下降，不能据此声称延迟 ACK 提升吞吐量。
 
 带宽与抖动（T5、T6）需要虚拟机或路由器侧的 `tc netem` 支持，仓库内的故障注入器不模拟带宽限制，报告中必须区分这两类实验来源。
 

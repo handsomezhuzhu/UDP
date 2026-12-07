@@ -315,6 +315,8 @@ elif ack_urgent or ack_deferred >= 2 or now >= ack_deadline or 文件已收齐:
 3. 清零重复 ACK 计数，等待 ACK 推进。
 4. 同一个 `ack_number` 在没有新进展时不能无限触发快速重传。
 
+只有不携带数据的纯 ACK 才计入重复 ACK：双向传输时同一批 DATA 会捎带完全相同的 `(ack_number, sack_bitmap)`，若也计数，无丢包时就会触发虚假快速重传（与 RFC 5681 的定义一致）。捎带的 ACK 同样携带当前 SACK 位图。
+
 SR 中如果 SACK 已经明确指出更早缺口，优先重传最早未确认且没有被确认的报文。
 
 ## 7. RTT、RTO 和 Karn 算法

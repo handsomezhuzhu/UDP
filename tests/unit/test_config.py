@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from rudp.config import Config, load, with_ack_delay
+from rudp.config import Config, TimerConfig, load, with_ack_delay
 
 
 class ConfigTests(unittest.TestCase):
@@ -89,6 +89,20 @@ class ConfigTests(unittest.TestCase):
 
             self.assertEqual(load(path).transport.max_payload, 700)
 
+
+class DirectConfigValidationTests(unittest.TestCase):
+    def test_config_built_in_python_is_validated_without_override(self) -> None:
+        # PR #7 review: a Config passed straight to TransferSession/transfer()
+        # must not bypass the ack delay limits.
+        too_long = Config(timer=TimerConfig(ack_delay_ms=600))
+        with self.assertRaisesRegex(ValueError, "ack_delay_ms"):
+            with_ack_delay(too_long, None)
+
+    def test_transfer_session_rejects_invalid_direct_config(self) -> None:
+        from rudp.file_transfer import TransferSession
+
+        with self.assertRaisesRegex(ValueError, "ack_delay_ms"):
+            TransferSession(None, Config(timer=TimerConfig(ack_delay_ms=600)), "sr")
 
 if __name__ == "__main__":
     unittest.main()

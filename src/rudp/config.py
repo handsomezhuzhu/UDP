@@ -60,10 +60,14 @@ MAX_ACK_DELAY_MS = 500
 
 
 def with_ack_delay(config: Config, ack_delay_ms: int | None) -> Config:
-    """Return ``config`` with ``timer.ack_delay_ms`` overridden and validated."""
+    """Return ``config`` with ``timer.ack_delay_ms`` overridden and validated.
+
+    The configuration is validated even without an override, so a ``Config``
+    built directly in Python cannot bypass the ack delay limits.
+    """
 
     if ack_delay_ms is None:
-        return config
+        return _validate(config)
     return _validate(
         replace(config, timer=replace(config.timer, ack_delay_ms=ack_delay_ms))
     )
