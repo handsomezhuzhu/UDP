@@ -179,6 +179,13 @@ class InboundStream:
             self.assembler.abort()
 
 
+def _is_file_end(payload: bytes) -> bool:
+    try:
+        return decode_record(payload).kind is RecordKind.FILE_END
+    except RecordError:
+        return False
+
+
 class TransferSession:
     """Drive one connection until the configured directions are complete."""
 
@@ -360,12 +367,20 @@ class TransferSession:
                 # ACKs may be waiting; checking timers after only the first
                 # one would retransmit packets that are already acknowledged.
                 # ACKs that become due are sent per packet, so draining does
-                # not coalesce ACKs beyond what ack_delay_ms allows.
+                # not coalesce ACKs beyond what ack_delay_ms allows. The
+                # backlog is consumed first, exactly as at the top of the
+                # loop, so each ACK advertises the window after consumption.
+                # Draining stops once this session is finished: anything
+                # still queued (e.g. the peer's next transfer on the same
+                # connection) belongs to the next session.
                 while packet is not None:
                     if self._on_packet(packet, time.monotonic()):
                         self.last_progress = time.monotonic()
+                    self._drain_backlog(time.monotonic())
                     if self._ack_due(time.monotonic()):
                         self._send_pending_ack(time.monotonic())
+                    if self._finished():
+                        break
                     packet = self._receive(0.0)
                 self._on_timers(time.monotonic())
         finally:
@@ -473,7 +488,14 @@ class TransferSession:
             return
         if window <= previous:
             return
-        if previous == 0 or window - previous >= self.window_update_threshold:
+        # Also announce a window that grew from "too small for one more
+        # packet" to "room for one": the sender cannot send and, the window
+        # being non-zero, will not probe either, so it would stall.
+        if (
+            previous == 0
+            or window - previous >= self.window_update_threshold
+            or previous < self.payload_limit <= window
+        ):
             self.ack_urgent = True
         self.last_advertised_window = window
 
@@ -796,6 +818,12 @@ class TransferSession:
         for payload in delivered:
             self.backlog.append((received_at, payload))
             self.backlog_bytes += len(payload)
+        if any(_is_file_end(payload) for payload in delivered):
+            # The final record is verified and committed to disk before
+            # anything can acknowledge it. Otherwise a failing commit
+            # (digest mismatch, os.replace error) would leave the sender
+            # believing the whole file was delivered.
+            self._drain_backlog(received_at, force=True)
         if metrics is not None:
             metrics.observe_rwnd(self._advertised_window())
         self._record_receive_window_sample()

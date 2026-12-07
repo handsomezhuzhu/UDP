@@ -302,7 +302,7 @@ elif ack_urgent or ack_deferred >= 2 or now >= ack_deadline or 文件已收齐:
     发送独立 ACK 并清除状态
 ```
 
-等待超时 `_next_wait()` 会把 `ack_deadline` 纳入最近截止时间，因此单独到达的 DATA 最多被推迟约 `ack_delay_ms`，ACK 不会因为延迟策略丢失。合并两个 DATA 或计时器到期发出的 ACK 计入 `delayed_acks`；捎带不计入。
+每次发送 ACK 前先把到期的 backlog 交给应用，ACK 通告的是消费后的窗口；`FILE_END` 记录到达时立即校验并落盘，之后才可能被确认。等待超时 `_next_wait()` 会把 `ack_deadline` 纳入最近截止时间，因此单独到达的 DATA 最多被推迟约 `ack_delay_ms`，ACK 不会因为延迟策略丢失。合并两个 DATA 或计时器到期发出的 ACK 计入 `delayed_acks`；捎带不计入。
 
 两条约束保证延迟 ACK 不破坏可靠性：`ack_delay_ms` 必须小于 `min_rto_ms`，推迟的 ACK 不会触发发送方误超时；停等模式（`--mode stop`）忽略该值，因为窗口只有一个报文，推迟 ACK 只会让每个报文多等 `ack_delay_ms`。双方的 `ack_delay_ms` 可以不同，握手不协商该值。
 
@@ -380,7 +380,10 @@ rwnd = max(receive_capacity - receive_buffer_bytes, 0)
 ```text
 if previous_rwnd == 0 and rwnd > 0:          send_window_update()
 elif rwnd - previous_rwnd >= 2 * MSS:        send_window_update()
+elif previous_rwnd < MSS <= rwnd:            send_window_update()
 ```
+
+第三条覆盖接收缓存小于两个报文的情况：窗口从「放不下一个满载报文」恢复到「能放下」时增量可能低于 2 MSS，但发送方此时既不能发送、又因窗口非零而不会探测，不通告就会卡住。
 
 阈值取两个 MSS（本实现为 `2 * max_payload`），避免每消费一条记录就发一个 ACK。窗口更新是普通 ACK，不占序号，也不需要单独定时器。
 

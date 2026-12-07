@@ -9,8 +9,8 @@
 - **延迟 ACK**：`timer.ack_delay_ms > 0` 时接收方对按序 DATA 推迟独立 ACK，每两个按序 DATA 至少确认一次，单个 DATA 最多等待 `ack_delay_ms`；乱序、重复、填补缺口、FIN、PROBE 和窗口更新仍立即确认，能捎带时不单独发送。停等模式忽略该值（见 `docs/algorithms.md` 6.1 节）。
 - **命令行 `--ack-delay-ms N`**：覆盖配置文件中的 `timer.ack_delay_ms`，非法值以参数错误退出。
 - **指标**：`summary()` 与 `summarize_results.py` 输出新增 `ack_delay_ms`、`delayed_acks` 两列。
-- **实验**：`configs/delayed-ack.json` 与 `T9-delayed-ack-sr` 场景，与 `T1-loss-1pct-sr` 对照；本机回环下接收方 ACK 数约 241 → 148，goodput 无可见差异。
-- **测试**：新增 `tests/integration/test_delayed_ack.py`（8 个用例）及配置、CLI、指标相关用例，测试总数 86 → 106。
+- **实验**：`configs/delayed-ack.json` 与 `T9-delayed-ack-sr` 场景，与 `T1-loss-1pct-sr` 对照；本机回环下接收方 ACK 数 226 → 134，goodput 无可见差异。
+- **测试**：新增 `tests/integration/test_delayed_ack.py`（8 个用例）及配置、CLI、指标相关用例，测试总数 86 → 109。
 
 ### 修复
 
@@ -19,6 +19,9 @@
 - **虚假快速重传**：同一批 DATA 捎带相同的 `(ack_number, sack_bitmap)`，之前会被对端当作重复 ACK，无丢包双向传输两端各触发约 28 次快速重传。现在与 TCP（RFC 5681）一致，只有不携带数据的纯 ACK 才计入重复 ACK。
 - **捎带 ACK 缺少 SACK 位图**：SR 发送 DATA 时现在携带与独立 ACK 相同的当前 SACK 位图，避免对端重传已缓存的报文。
 - **批内报文提前超时**：每个 DATA 以自身实际发送时刻计时；事件循环在运行重传定时器前先处理 socket 中已到达的全部报文（到期的 ACK 逐个发送，不额外合并）。
+- **小接收窗口卡死**：接收循环在发送 ACK 前先消费 backlog，ACK 通告的是消费后的窗口；窗口从「放不下一个报文」恢复到「能放下一个报文」时也主动发送窗口更新（之前增量低于两个报文的阈值时不发送，发送方既不能发也不会探测）。
+- **落盘前确认 `FILE_END`**：收到 `FILE_END` 记录时立即校验并提交文件，再允许确认；提交失败（摘要不符、`os.replace` 出错）时发送方不会认为文件已交付。
+- **顺序双向传输误读下一轮首包**：本轮会话完成后不再继续非阻塞读取，留给下一次 `receive_file()`。
 - **直接构造的 `Config` 绕过校验**：`TransferSession`/`transfer()` 现在总是校验最终生效的 `ack_delay_ms`。
 - `test_sr_recovers_from_ack_loss` 不再断言必然超时：窗口内有多个报文时，后续累计 ACK 会覆盖丢失的 ACK。
 

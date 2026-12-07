@@ -68,6 +68,7 @@
 | I-CLOSE-02 | 同时关闭 | 双端在有限时间内退出并关闭 socket | `test_flow_control.py` |
 | I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | `test_flow_control.py` |
 | I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 或窗口更新恢复 | `test_flow_control.py` |
+| I-LOOP-01 | 接收循环边界 | 接收缓存小于两个报文时不卡死；接收方落盘失败时发送方不能报告成功；顺序双向传输时已完成的会话不读取下一轮的首包 | `test_receive_loop.py` |
 | I-DACK-01 | 延迟 ACK | 按序 DATA 两两合并确认、ACK 数下降；单个 DATA 在 `ack_delay_ms` 后确认；乱序、1% 丢包和混合配置双向传输哈希一致；停等模式不延迟 | `test_delayed_ack.py` |
 
 上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）也有用例：两侧同时 `close()` 时都收不到自己 FIN 的 ACK，会退化为重试耗尽，测试断言的是「有限时间内结束且两端 socket 都已关闭」，而不是优雅的四次挥手。这一点必须在报告里如实说明，不能声称实现了完整的 TIME-WAIT 流程。
@@ -161,7 +162,7 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 | `T9-delayed-ack-sr` | `configs/delayed-ack.json` | SR / Reno | 256 KiB | 与 `T1-loss-1pct-sr` 相同，只把 `ack_delay_ms` 设为 10，对照延迟 ACK |
 | `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB | 接收方每 100 ms 才消费一批数据，接收缓存 4 KiB |
 
-`T9-delayed-ack-sr` 与 `T1-loss-1pct-sr` 的一次本机回环对照（各 3 次，种子相同）：接收方独立 ACK 从约 241 个降到 148 个（约 −39%，其中 87–88 个为合并或定时器到期发出），两组都是 2 次超时重传，goodput 均值都约 0.61 MB/s，没有可见差异。回环链路 RTT 很小，吞吐量主要受 200 ms 最小 RTO 的两次超时限制，因此该实验只说明 ACK 开销下降，不能据此声称延迟 ACK 提升吞吐量。
+`T9-delayed-ack-sr` 与 `T1-loss-1pct-sr` 的一次本机回环对照（各 3 次，种子相同）：接收方独立 ACK 从 226 个降到 134–135 个（约 −41%，其中 91–92 个为合并或定时器到期发出），两组都是 2 次超时重传，goodput 均值都约 0.61 MB/s，没有可见差异。回环链路 RTT 很小，吞吐量主要受 200 ms 最小 RTO 的两次超时限制，因此该实验只说明 ACK 开销下降，不能据此声称延迟 ACK 提升吞吐量。
 
 带宽与抖动（T5、T6）需要虚拟机或路由器侧的 `tc netem` 支持，仓库内的故障注入器不模拟带宽限制，报告中必须区分这两类实验来源。
 
