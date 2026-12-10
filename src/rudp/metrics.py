@@ -56,6 +56,11 @@ class TransferMetrics:
     data_packets_received: int = 0
     ack_packets_sent: int = 0
     ack_packets_received: int = 0
+    # Delayed ACK (receive direction): the delay in effect for this run and
+    # how many standalone ACKs covered two DATA packets or waited for the
+    # delay timer instead of being sent immediately.
+    ack_delay_ms: int = 0
+    delayed_acks: int = 0
     duplicate_data: int = 0
     out_of_order: int = 0
     checksum_errors: int = 0
@@ -157,6 +162,8 @@ class TransferMetrics:
             "data_packets_received": self.data_packets_received,
             "ack_packets_sent": self.ack_packets_sent,
             "ack_packets_received": self.ack_packets_received,
+            "ack_delay_ms": self.ack_delay_ms,
+            "delayed_acks": self.delayed_acks,
             "retransmissions": self.retransmissions,
             "fast_retransmits": self.fast_retransmits,
             "timeouts": self.timeouts,

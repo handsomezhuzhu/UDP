@@ -108,8 +108,13 @@ class ConcurrentControlTests(unittest.TestCase):
                     # Flip pause/resume as fast as the loop allows; if either
                     # path raced with the run loop the transfer would fail.
                     while not stop.is_set():
-                        session.request_pause()
-                        session.request_resume()
+                        receiver_session = shared.get("receiver_session")
+                        if (
+                            receiver_session is not None
+                            and receiver_session.inbound.transfer_id is not None
+                        ):
+                            receiver_session.request_pause()
+                            receiver_session.request_resume()
                         time.sleep(0.001)
 
                 toggler = threading.Thread(target=toggle)
@@ -166,6 +171,7 @@ class ConcurrentControlTests(unittest.TestCase):
 
                 def cancel_soon() -> None:
                     time.sleep(0.05)
+                    session.peer_paused = True
                     session.cancel("integration test")
 
                 canceller = threading.Thread(target=cancel_soon)

@@ -156,6 +156,7 @@ python -m rudp_endpoint \
 - `ack_delay_ms >= 0` 且必须小于 `min_rto_ms`；默认 0 表示立即 ACK。
 - `time_wait_ms` 在 `[0, 60000]`，默认 250 ms（FIN 交换后的 linger，不是 TCP 的 2×MSL）。
 - `consumer_delay_ms` 在 `[0, 60000]`，默认 0（不人为延迟消费）。
+- `ack_delay_ms` 在 `[0, 500]` 且必须小于 `min_rto_ms`，默认 0（立即 ACK）。大于 0 时接收方对按序 DATA 启用延迟 ACK（见 [算法说明](./algorithms.md) 6.1 节）；停等模式忽略该值。命令行 `--ack-delay-ms N` 可覆盖，取值规则相同。
 - 发送端和接收端协商出的参数必须取双方兼容范围。
 - 故障率必须在 `[0, 1]`，`delay_ms >= 0`。
 - 配置文件可以带 UTF-8 BOM（读取使用 `utf-8-sig`）。

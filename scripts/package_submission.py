@@ -123,7 +123,7 @@ RUN_SH = """#!/bin/sh
 # for example:
 #   ./run.sh --role {role} {short_command}
 cd "$(dirname "$0")" || exit 1
-PYTHONPATH=src exec python -m rudp_endpoint "$@"
+PYTHONPATH=src exec python3 -m rudp_endpoint "$@"
 """
 
 
@@ -207,9 +207,9 @@ def main(argv: list[str] | None = None) -> int:
     missing: list[str] = []
     if not (REPO_ROOT / "docs" / "contribution.md").is_file():
         missing.append("docs/contribution.md（成员贡献）")
-    if not any("report" in str(p) for p in report_files):
+    if not any(p.suffix.lower() == ".pdf" for p in report_files):
         missing.append("report/*.pdf（技术报告）")
-    if not any("presentation" in str(p) for p in report_files):
+    if not any(p.suffix.lower() in {".ppt", ".pptx"} for p in report_files):
         missing.append("presentation/*.pptx（PPT）")
 
     out_dir = args.output if args.output.is_absolute() else REPO_ROOT / args.output
@@ -256,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
             (endpoint_dir / "run.sh").write_text(
                 RUN_SH.format(role=role, short_command=SHORT_COMMANDS[role]),
                 encoding="utf-8",
+                newline="\n",
             )
         for path in extra_files:
             relative = path.relative_to(REPO_ROOT)
@@ -273,8 +274,16 @@ def main(argv: list[str] | None = None) -> int:
 
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
             for path in sorted(staging.rglob("*")):
-                if path.is_file():
-                    bundle.write(path, path.relative_to(staging))
+                if not path.is_file():
+                    continue
+                name = path.relative_to(staging)
+                if path.name == "run.sh" and len(name.parts) == 2:
+                    info = zipfile.ZipInfo(name.as_posix())
+                    info.create_system = 3
+                    info.external_attr = 0o100755 << 16
+                    bundle.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+                else:
+                    bundle.write(path, name)
 
     size = archive.stat().st_size / 1024
     print(f"{archive} ({size:.0f} KiB, {len(manifest['entries'])} files)")

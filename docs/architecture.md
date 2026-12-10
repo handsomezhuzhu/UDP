@@ -102,7 +102,7 @@ ReceiveState
     receive_buffer_bytes 当前缓存字节数
     receive_capacity     接收缓存总容量
     delivered_offset     已交付应用层的字节位置
-    ack_pending          是否需要发送 ACK
+    ack_urgent/deferred  立即确认或等待合并的 DATA
     last_ack_sent        最近发送的 ACK 值
 ```
 

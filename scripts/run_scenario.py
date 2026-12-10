@@ -158,20 +158,34 @@ def run_once(
         stderr=subprocess.PIPE,
         text=True,
     )
-    time.sleep(0.4)
-    a_result = subprocess.run(
-        a_command,
-        cwd=REPO_ROOT,
-        env=environment,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    a_returncode = None
+    a_stderr = ""
     try:
-        b_stdout, b_stderr = b_process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        b_process.kill()
-        b_stdout, b_stderr = b_process.communicate()
+        time.sleep(0.4)
+        try:
+            a_result = subprocess.run(
+                a_command,
+                cwd=REPO_ROOT,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            a_returncode = a_result.returncode
+            a_stderr = a_result.stderr
+        except subprocess.TimeoutExpired:
+            a_stderr = f"endpoint A timed out after {timeout:g} s"
+            b_process.kill()
+        try:
+            _, b_stderr = b_process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            b_process.kill()
+            _, b_stderr = b_process.communicate()
+            b_stderr += f"\nendpoint B timed out after {timeout:g} s"
+    finally:
+        if b_process.poll() is None:
+            b_process.kill()
+            b_process.communicate()
     elapsed = time.monotonic() - started
 
     def load(path: Path) -> dict | None:
@@ -202,14 +216,14 @@ def run_once(
         "received_sha256": sha256_file(output_b_path) if output_b_path.exists() else None,
         "forward_ok": received_ok,
         "reverse_ok": reverse_ok,
-        "success": bool(received_ok and reverse_ok and a_result.returncode == 0 and b_process.returncode == 0),
-        "a_returncode": a_result.returncode,
+        "success": bool(received_ok and reverse_ok and a_returncode == 0 and b_process.returncode == 0),
+        "a_returncode": a_returncode,
         "b_returncode": b_process.returncode,
         "wall_clock_s": round(elapsed, 3),
         "config": str(config),
         "a": a_summary,
         "b": b_summary,
-        "a_stderr": a_result.stderr[-4000:],
+        "a_stderr": a_stderr[-4000:],
         "b_stderr": b_stderr[-4000:],
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }

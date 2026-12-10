@@ -9,7 +9,7 @@ import socket
 import sys
 import time
 
-from rudp.config import Config, load
+from rudp.config import Config, load, with_ack_delay
 from rudp.connection import Connection
 from rudp.constants import (
     ARQ_GO_BACK_N,
@@ -124,6 +124,15 @@ def main(argv: list[str] | None = None) -> int:
             "(default: transport.consumer_delay_ms from the config)"
         ),
     )
+    parser.add_argument(
+        "--ack-delay-ms",
+        type=int,
+        default=None,
+        help=(
+            "delay standalone ACKs for in-order DATA by up to this long; "
+            "ignored in stop mode (default: timer.ack_delay_ms from the config)"
+        ),
+    )
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument(
         "--version",
@@ -154,6 +163,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"could not load config: {error}")
     if args.time_wait is None:
         args.time_wait = config.timer.time_wait_ms / 1000.0
+    try:
+        config = with_ack_delay(config, args.ack_delay_ms)
+    except ValueError as error:
+        parser.error(f"invalid --ack-delay-ms: {error}")
     cc = args.cc or config.congestion.algorithm
     options = _options(config, args.mode, cc)
     # The handshake previously used the hard-coded 5 x 0.2 s default, which

@@ -13,7 +13,11 @@ from rudp.config import (
     TimerConfig,
     TransportConfig,
 )
+from rudp.application.records import ControlCommand, decode as decode_record, parse_control
 from rudp.connection import Connection
+from rudp.constants import FLAG_ACK, FLAG_PROBE
+from rudp.fault_injector import FaultInjector
+from rudp.packet import decode as decode_packet
 from rudp.file_transfer import TransferError, TransferSession
 from rudp.options import NegotiatedOptions
 
@@ -145,6 +149,60 @@ class PauseSemanticsTests(unittest.TestCase):
                 if thread.is_alive():
                     receiver_socket.close()
                     thread.join(timeout=1)
+
+    def test_lost_resume_is_retried_and_stale_pause_is_ignored(self) -> None:
+        class DropFirstResume(FaultInjector):
+            resume_dropped = False
+
+            def transmit(self, sock, datagram, peer, *, is_ack):
+                packet = decode_packet(datagram)
+                if (
+                    packet.flags == FLAG_PROBE | FLAG_ACK
+                    and parse_control(decode_record(packet.payload)) is ControlCommand.RESUME
+                    and not self.resume_dropped
+                ):
+                    self.resume_dropped = True
+                    return 0
+                return super().transmit(sock, datagram, peer, is_ack=is_ack)
+
+        with tempfile.TemporaryDirectory() as directory, socket.socket(
+            socket.AF_INET, socket.SOCK_DGRAM
+        ) as a_sock, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b_sock:
+            a_sock.bind(("127.0.0.1", 0))
+            b_sock.bind(("127.0.0.1", 0))
+            a = Connection(a_sock, peer=b_sock.getsockname(), connection_id=4, extended_records=True)
+            injector = DropFirstResume(FaultInjectionConfig())
+            b = Connection(b_sock, peer=a_sock.getsockname(), connection_id=4,
+                           extended_records=True, fault_injector=injector)
+            send = TransferSession(a, config(), "sr", "none")
+            receive = TransferSession(b, config(), "sr", "none")
+            path = Path(directory) / "source.bin"
+            path.write_bytes(b"sample")
+            send.send_file(path)
+            receive.receive_file(Path(directory) / "target.bin")
+            send._flush_new_data(time.monotonic())
+            receive._on_packet(receive._receive(1), time.monotonic())
+
+            receive.request_pause()
+            receive._service_controls(10.0)
+            pause = send._receive(1)
+            send._on_packet(pause, 10.0)
+            receive._on_packet(receive._receive(1), 10.0)
+            self.assertTrue(send.peer_paused)
+
+            receive.request_resume()
+            receive._service_controls(10.1)
+            self.assertTrue(injector.resume_dropped)
+            self.assertTrue(send.peer_paused)
+            # The receiver retries without another request_resume() call.
+            receive._service_controls(10.4)
+            send._on_packet(send._receive(1), 10.4)
+            receive._on_packet(receive._receive(1), 10.4)
+            send._on_packet(pause, 10.5)
+            self.assertFalse(send.peer_paused)
+            self.assertEqual(send.last_peer_control, "RESUME")
+            send.abort()
+            receive.abort()
 
     def test_pause_before_metadata_is_rejected(self) -> None:
         receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

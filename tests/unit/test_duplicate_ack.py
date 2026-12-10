@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from rudp.connection import Connection
+from rudp.congestion_control import CongestionState
 from rudp.constants import FLAG_ACK
 from rudp.file_transfer import TransferSession
 from rudp.config import Config, CongestionConfig, FaultInjectionConfig, TimerConfig, TransportConfig
@@ -82,6 +83,10 @@ class DuplicateAckCountingTests(unittest.TestCase):
 
         self.assertEqual(session.duplicate_acks, 3)
         self.assertEqual(session.fast_retransmitted_for, 10)
+        self.assertEqual(session.controller.state, CongestionState.FAST_RECOVERY)
+
+        session._on_ack(Packet(FLAG_ACK, 91, 1, 14, receive_window=65536), 0.2)
+        self.assertEqual(session.controller.state, CongestionState.CONGESTION_AVOIDANCE)
 
     def test_cumulative_progress_clears_the_counter(self) -> None:
         session, _ = self._session()

@@ -178,17 +178,22 @@ class WindowedTransferTests(unittest.TestCase):
         self.assertGreater(metrics["sender"]["retransmissions"], 0)
 
     def test_sr_recovers_from_ack_loss(self) -> None:
+        # With several DATA in flight a later cumulative ACK covers the
+        # lost ones, so recovery need not involve a timeout; ``_run``
+        # already checks the delivered file byte for byte.
+        injector = DropFirstAcks(2)
         metrics = self._run(
             "sr",
             32768,
             cc="reno",
-            receiver_injector=DropFirstAcks(2),
+            receiver_injector=injector,
         )
         # With a full send window the cumulative ACK of the following segment
         # covers the lost ones, so recovery must not depend on a timeout. The
         # helper already asserts the delivered file and its SHA-256; here we
         # only pin that the transfer really completed.
         self.assertEqual(metrics["sender"]["bytes_delivered"], 32768)
+        self.assertEqual(injector.dropped_packets, 2)
         self.assertEqual(metrics["receiver"]["bytes_delivered"], 32768)
 
     def test_sr_recovers_from_reordering(self) -> None:

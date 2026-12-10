@@ -263,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
     comparisons = 0
     if args.compare:
         for scenario, group in sorted(_group_runs(traces, args.compare_prefix).items()):
-            series = [(trace.stem, read_trace(trace)) for trace in group]
+            series = [(f"{trace.parent.name} / {trace.stem}", read_trace(trace)) for trace in group]
             target = out_dir / f"compare-{scenario}-{args.compare_key}.svg"
             target.write_text(
                 render_comparison(

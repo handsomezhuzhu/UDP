@@ -22,6 +22,11 @@ from .packet import Packet, PacketError, decode, encode
 from .sequence import add
 
 
+# SYN packets have no selective acknowledgments; bit 0 advertises support for
+# fragmented metadata, compact FILE_END and confirmed pause/resume requests.
+CAP_EXTENDED_RECORDS = 1
+
+
 class ConnectionState(str, Enum):
     CLOSED = "CLOSED"
     LISTEN = "LISTEN"
@@ -55,6 +60,8 @@ class Connection:
     send_next: int = 0
     receive_next: int = 0
     options: NegotiatedOptions | None = None
+    extended_records: bool = False
+    pending_data: Packet | None = None
 
     def _send(self, packet: Packet) -> None:
         if self.peer is None:
@@ -78,6 +85,10 @@ class Connection:
             self.sock.settimeout(remaining)
             try:
                 datagram, address = self.sock.recvfrom(RECV_BUFFER_SIZE)
+            except socket.timeout:
+                if self.fault_injector is not None and self.peer is not None:
+                    self.fault_injector.flush(self.sock, self.peer)
+                raise
             except ConnectionResetError:
                 # On Windows an ICMP port-unreachable (the peer closed its
                 # socket, or a firewall rejected the datagram) surfaces as
@@ -139,6 +150,7 @@ class Connection:
                     connection_id=self.connection_id,
                     sequence_number=initial_sequence,
                     ack_number=0,
+                    sack_bitmap=CAP_EXTENDED_RECORDS,
                     receive_window=self.options.receive_buffer_bytes,
                     payload=option_payload,
                 )
@@ -158,6 +170,7 @@ class Connection:
                 self._abort(str(error))
                 raise HandshakeError(f"handshake option negotiation failed: {error}") from error
 
+            self.extended_records = bool(packet.sack_bitmap & CAP_EXTENDED_RECORDS)
             self.receive_next = add(packet.sequence_number)
             self.send_next = add(initial_sequence)
             self._send(
@@ -219,6 +232,7 @@ class Connection:
 
             self.connection_id = packet.connection_id
             self.options = negotiated
+            self.extended_records = bool(packet.sack_bitmap & CAP_EXTENDED_RECORDS)
             option_payload = encode_options(self.options)
             self.receive_next = add(packet.sequence_number)
             self.send_next = secrets.randbits(32)
@@ -236,6 +250,7 @@ class Connection:
                         ack_number=self.receive_next,
                         receive_window=self.options.receive_buffer_bytes,
                         payload=option_payload,
+                        sack_bitmap=CAP_EXTENDED_RECORDS if self.extended_records else 0,
                     )
                 )
                 try:
@@ -251,13 +266,14 @@ class Connection:
                     # retrying.
                     attempts = 0
                     continue
-                if response.flags & FLAG_DATA:
+                if response.flags & FLAG_DATA and response.ack_number == add(initial_sequence):
                     # Data can only arrive after the peer considers the
                     # connection established, so our final ACK was delivered
                     # or the peer moved on regardless. Treat it as an
                     # implicit confirmation rather than making both ends
                     # wait for a retransmission of a packet that is already
                     # irrelevant.
+                    self.pending_data = response
                     self.send_next = add(initial_sequence)
                     self.state = ConnectionState.ESTABLISHED
                     self.sock.settimeout(None)
@@ -318,42 +334,32 @@ class Connection:
                     ack_number=self.receive_next,
                 )
             )
-            try:
-                packet = self._receive(time.monotonic() + timeout)
-            except (HandshakeError, socket.timeout):
-                continue
-            if packet.flags & FLAG_RST:
-                break
-            if packet.flags & FLAG_FIN:
-                # Simultaneous close: confirm the peer's FIN first, otherwise
-                # it retransmits forever while we wait for our own ACK.
-                if packet.sequence_number == self.receive_next:
-                    self.receive_next = add(self.receive_next)
-                self.state = ConnectionState.CLOSING
-                self._send(
-                    Packet(
-                        flags=FLAG_ACK,
-                        connection_id=self.connection_id,
-                        sequence_number=fin_sequence,
-                        ack_number=self.receive_next,
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    packet = self._receive(deadline)
+                except (HandshakeError, socket.timeout):
+                    break
+                if packet.flags & FLAG_RST:
+                    self.state = ConnectionState.RESET
+                    break
+                if packet.flags & FLAG_FIN:
+                    if packet.sequence_number == self.receive_next:
+                        self.receive_next = add(self.receive_next)
+                    self.state = ConnectionState.CLOSING
+                    self._send(
+                        Packet(
+                            flags=FLAG_ACK,
+                            connection_id=self.connection_id,
+                            sequence_number=fin_sequence,
+                            ack_number=self.receive_next,
+                        )
                     )
-                )
-            if (
-                packet.flags & FLAG_ACK
-                and not packet.flags & FLAG_FIN
-                and packet.ack_number == add(fin_sequence)
-            ):
-                acknowledged = True
-                self.state = ConnectionState.TIME_WAIT
-                break
-            if (
-                packet.flags & FLAG_ACK
-                and packet.flags & FLAG_FIN
-                and packet.ack_number == add(fin_sequence)
-            ):
-                # The peer's FIN also carried the ACK of our FIN.
-                acknowledged = True
-                self.state = ConnectionState.TIME_WAIT
+                if packet.flags & FLAG_ACK and packet.ack_number == add(fin_sequence):
+                    acknowledged = True
+                    self.state = ConnectionState.TIME_WAIT
+                    break
+            if acknowledged or self.state is ConnectionState.RESET:
                 break
 
         if acknowledged and time_wait > 0:
@@ -376,6 +382,9 @@ class Connection:
                         )
                     )
 
+        if self.fault_injector is not None and self.peer is not None:
+            self.fault_injector.flush(self.sock, self.peer)
         if close_socket:
             self.sock.close()
+        self.pending_data = None
         self.state = ConnectionState.CLOSED

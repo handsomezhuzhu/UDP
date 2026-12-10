@@ -35,6 +35,8 @@ COLUMNS = [
     "data_packets_received",
     "ack_packets_sent",
     "ack_packets_received",
+    "ack_delay_ms",
+    "delayed_acks",
     "retransmissions",
     "fast_retransmits",
     "timeouts",
@@ -82,9 +84,16 @@ def main(argv: list[str] | None = None) -> int:
             continue
         for role_key in ("a", "b"):
             side = record.get(role_key)
-            if not isinstance(side, dict):
-                continue
-            for transfer in side.get("transfers", []):
+            transfers = side.get("transfers", []) if isinstance(side, dict) else []
+            if not transfers and record.get("success") is False:
+                # A timed-out endpoint may never write a transfer log. Its
+                # attempt still counts in the completion rate.
+                primary = "send" if role_key == "a" else "receive"
+                transfers = [{"direction": primary}]
+                if record.get("duplex"):
+                    reverse = "receive" if primary == "send" else "send"
+                    transfers.append({"direction": reverse})
+            for transfer in transfers:
                 row = {column: "" for column in COLUMNS}
                 for column in (
                     "run_id",
@@ -108,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
                 # direction is unambiguous in the CSV.
                 sent = transfer.get("data_packets_sent") or 0
                 received = transfer.get("data_packets_received") or 0
-                row["direction"] = "send" if sent or not received else "receive"
+                row["direction"] = transfer.get("direction", "send" if sent or not received else "receive")
                 rows.append(row)
 
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -141,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
 def _numbers(rows: list[dict[str, object]], column: str) -> list[float]:
     values: list[float] = []
     for row in rows:
+        if row.get("success") is False:
+            continue
         raw = row.get(column)
         if raw in ("", None):
             continue

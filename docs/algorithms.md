@@ -286,39 +286,44 @@ on_sr_timeout(seq, now):
 
 ### 6.1 ACK 发送策略
 
-`ack_delay_ms = 0`（默认）时每个按序到达的 DATA 立即确认，这是 V1 规则。设为正数后启用延迟 ACK：
+默认 `ack_delay_ms = 0`，每个 DATA 都立即 ACK。`ack_delay_ms > 0` 时接收方启用延迟 ACK（`src/rudp/file_transfer.py` 的 `TransferSession`），状态由三个变量表示：
+
+- `ack_urgent`：本轮循环必须发出 ACK；
+- `ack_deferred`：已收到但尚未确认的按序 DATA 个数；
+- `ack_deadline`：第一个被推迟的 DATA 最晚的确认时刻（收到时刻 + `ack_delay_ms`）。
+
+可以推迟的只有「按序到达」的 DATA：`receive_next` 恰好前进一个序号，且 SR 处理前后都没有乱序缓存。下列事件一律置 `ack_urgent`，立即确认：
+
+1. 乱序、重复 DATA（前进量为 0），让发送方及时看到重复 ACK 和 SACK；
+2. 填补缺口的 DATA（前进量大于 1）或仍留有乱序缓存的 DATA；
+3. FIN、PROBE；
+4. 接收窗口从 0 恢复或增长超过两个报文的窗口更新。
+
+主循环每一轮按下面的顺序决定 ACK：
 
 ```text
-on_in_order_data(now):
-    pending_ack_segments += 1
-    if ack_delay == 0 or not delivered or pending_ack_segments >= 2 or rwnd == 0:
-        send_ack_now()
-    elif ack_deadline is None:
-        ack_deadline = now + ack_delay
+if 本轮发出了自己的 DATA:            # ack_number 已捎带
+    清除 ack_urgent / ack_deferred / ack_deadline
+elif ack_urgent or ack_deferred >= 2 or now >= ack_deadline or 文件已收齐:
+    发送独立 ACK 并清除状态
 ```
 
-四条立即确认的例外都有明确理由：
+每次发送 ACK 前先释放到期的 backlog，ACK 通告的是消费后的窗口。按序交付的记录立即写入文件组装器，`FILE_END` 到达时先校验摘要并落盘，之后才可能被确认，因此落盘失败不会被发送方当作交付成功。等待超时 `_next_wait()` 会把 `ack_deadline` 纳入最近截止时间，因此单独到达的 DATA 最多被推迟约 `ack_delay_ms`，ACK 不会因为延迟策略丢失。合并两个 DATA 或计时器到期发出的 ACK 计入 `delayed_acks`；捎带不计入。
 
-1. `ack_delay == 0` 即关闭该优化。
-2. 乱序或重复报文必须立刻 ACK：发送方的快速重传依赖连续重复的累计 ACK，延迟会掩盖缺口。
-3. 已累计两个按序报文，达到「每两个 DATA 一次 ACK」的上限。
-4. 接收窗口降到 0，必须让发送方立刻知道要停。
+两条约束保证延迟 ACK 不破坏可靠性：`ack_delay_ms` 必须小于 `min_rto_ms`，推迟的 ACK 不会触发发送方误超时；停等模式（`--mode stop`）忽略该值，因为窗口只有一个报文，推迟 ACK 只会让每个报文多等 `ack_delay_ms`。双方的 `ack_delay_ms` 可以不同，握手不协商该值。
 
-ACK 不能因为延迟策略丢失：`ack_deadline` 参与 `next_wait()` 的计算，事件循环最迟在到期时发送；等待窗口结束进入 `linger` 阶段前也会先把挂起的 ACK 冲刷出去，否则传输的最后一个 `FILE_END` 会等到对端重传。配置校验要求 `ack_delay_ms < min_rto_ms`，避免延迟本身就触发重传。
+### 6.2 三个重复 ACK
 
-延迟 ACK 的收益取决于**瓶颈到底是什么**。本仓库在精确时钟下重复 6 次的实测结果：
+当发送方连续收到三个携带相同 `ack_number` 且没有新的 SACK 进展的 ACK 时，判断累计 ACK 对应的下一个报文可能丢失：
 
-| 链路 | 立即 ACK | 40 ms 延迟 ACK | 结论 |
-| --- | --- | --- | --- |
-| 本机回环，256 KiB | 20.7 MB/s，226 个 ACK | 23.4 MB/s，114 个 ACK | ACK 减半，吞吐量反升约 13% |
-| 40 ms 单向时延，128 KiB | 27.9 KB/s，115 个 ACK | 27.8 KB/s，68 个 ACK | 吞吐量不变（−0.3%），ACK 减少 40% |
+1. 重传 `ack_number` 对应的未确认报文。
+2. 调用拥塞控制的快速重传事件。
+3. 清零重复 ACK 计数，等待 ACK 推进。
+4. 同一个 `ack_number` 在没有新进展时不能无限触发快速重传。
 
-解释：
+只有不携带数据的纯 ACK 才计入重复 ACK：双向传输时同一批 DATA 会捎带完全相同的 `(ack_number, sack_bitmap)`，若也计数，无丢包时就会触发虚假快速重传（与 RFC 5681 的定义一致）。捎带的 ACK 同样携带当前 SACK 位图。
 
-- **回环**：`sendto`/`recvfrom` 的系统调用开销是瓶颈，而回环 RTT 只有微秒级，40 ms 的 ACK 延迟被后续 DATA 立刻填充，实际并不阻塞窗口推进。少发一半 ACK 就等于少一半系统调用，因此更快。
-- **高时延**：RTT 本身就是瓶颈，ACK 延迟被 RTT 淹没，吞吐量不变；但 ACK 数量确实减少 40%，在带宽受限或按包计费的链路上有实际意义。
-
-这个结果说明「延迟 ACK 一定提高吞吐量」是错的，也说明**实验必须报告所用链路**。早期版本曾记录「回环下延迟 ACK 使吞吐量腰斩」，那是用 Windows `time.monotonic()`（约 15.6 ms 分辨率）测量 15 ms 级传输产生的量化误差，不是协议行为；指标改用 `time.perf_counter()` 后该结论不成立。
+SR 中如果 SACK 已经明确指出更早缺口，优先重传最早未确认且没有被确认的报文。
 
 ## 7. RTT、RTO 和 Karn 算法
 
@@ -411,7 +416,7 @@ send_blocked_by_window = peer_rwnd <= 0
 has_more_to_send       = pending_queue or outstanding or (outbound file not finished)
 ```
 
-探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
+第二个条件覆盖「窗口非零但装不下队首报文、且没有在途数据」：此时不会再有 ACK 返回，若恰好丢失了重新打开窗口的那条窗口更新 ACK，只有探测能恢复。探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
 
 两个判定都必须包含额外的条件：
 

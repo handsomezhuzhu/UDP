@@ -149,9 +149,10 @@ def split_meta(
 
     if max_body < 1:
         raise RecordError("max_body must be positive")
-    blob = meta_blob(make_file_meta(transfer_id, name, size, digest))
-    if len(blob) <= max_body:
-        return [make_file_meta(transfer_id, name, size, digest)]
+    record = make_file_meta(transfer_id, name, size, digest)
+    if len(record.body) <= max_body:
+        return [record]
+    blob = meta_blob(record)
     parts: list[ApplicationRecord] = []
     for offset in range(0, len(blob), max_body):
         parts.append(
@@ -166,17 +167,12 @@ def split_meta(
     return parts
 
 
-def make_file_end(transfer_id: int, size: int) -> ApplicationRecord:
-    """End-of-file marker.
+def make_file_end(transfer_id: int, size: int, digest: bytes = b"") -> ApplicationRecord:
+    """Use a compact end marker, or include the digest for legacy peers."""
 
-    The digest used to be repeated in this record, which made it 53 bytes on
-    the wire and therefore impossible to send at all once ``max_payload`` was
-    small. The receiver already has to compute the SHA-256 itself - comparing
-    a value the sender computed against a value the sender sent proves
-    nothing - so the record only needs to carry the final size.
-    """
-
-    return ApplicationRecord(RecordKind.FILE_END, transfer_id, size, size, b"")
+    if digest and len(digest) != 32:
+        raise RecordError("SHA-256 digest must contain 32 bytes")
+    return ApplicationRecord(RecordKind.FILE_END, transfer_id, size, size, digest)
 
 
 def make_control(transfer_id: int, command: ControlCommand) -> ApplicationRecord:

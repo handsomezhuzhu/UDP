@@ -11,6 +11,7 @@ byte-identical to the source and the connection ends up cleanly closed.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import hashlib
 import random
 from pathlib import Path
@@ -27,7 +28,8 @@ from rudp.config import (
     TransportConfig,
 )
 from rudp.connection import Connection, ConnectionState
-from rudp.file_transfer import receive_file, send_file
+from rudp.fault_injector import FaultInjector
+from rudp.file_transfer import transfer
 from rudp.options import NegotiatedOptions
 
 MODES = ("stop", "gbn", "sr")
@@ -35,7 +37,7 @@ MODES = ("stop", "gbn", "sr")
 
 def _random_config(rng: random.Random, mode: str) -> Config:
     # Metadata is fragmented when it does not fit, so tiny payloads are legal
-    # now. 32 is the smallest that still leaves one byte of record body.
+    # now. Include a range of small payloads and the usual default MSS.
     payload = rng.choice((32, 48, 64, 128, 256, 512, 1200))
     buffer = rng.choice((payload, payload * 2, payload * 8, payload * 32, 65536))
     tmo = rng.choice((80, 150, 300))
@@ -90,8 +92,11 @@ def run_once(
 ) -> tuple[bool, str, dict[str, object]]:
     config = _random_config(rng, mode)
     options = _options(config, mode)
-    directory = tempfile.mkdtemp()
-    root = Path(directory)
+    with tempfile.TemporaryDirectory() as directory:
+        return _run_pair(config, options, mode, size, rng, timeout, Path(directory))
+
+
+def _run_pair(config, options, mode, size, rng, timeout, root):
     source = root / "source.bin"
     target = root / "target.bin"
     source.write_bytes(bytes(rng.randrange(256) for _ in range(size)))
@@ -99,15 +104,18 @@ def run_once(
     sender_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     receiver_socket.bind(("127.0.0.1", 0))
     sender_socket.bind(("127.0.0.1", 0))
-    receiver = Connection(receiver_socket)
-    sender = Connection(sender_socket)
+    receiver_injector = FaultInjector(config.fault_injection)
+    sender_injector = FaultInjector(replace(config.fault_injection, seed=config.fault_injection.seed + 1))
+    receiver = Connection(receiver_socket, fault_injector=receiver_injector)
+    sender = Connection(sender_socket, fault_injector=sender_injector)
     errors: dict[str, str] = {}
     started = time.monotonic()
 
     def receive_side() -> None:
         try:
             receiver.accept(options=options, retries=80, timeout=0.05)
-            receive_file(receiver, target, config, mode, config.congestion.algorithm)
+            transfer(receiver, config, mode, receive_path=target, timeout=timeout)
+            receiver.close(timeout=0.1, retries=10, time_wait=0.3)
         except BaseException as error:  # noqa: BLE001
             errors["receiver"] = f"{type(error).__name__}: {error}"
 
@@ -116,7 +124,8 @@ def run_once(
     sender_error = ""
     try:
         sender.connect(receiver_socket.getsockname(), options=options, retries=80, timeout=0.05)
-        send_file(sender, source, config, mode, config.congestion.algorithm)
+        transfer(sender, config, mode, send_path=source, timeout=timeout)
+        sender.close(timeout=0.1, retries=10, time_wait=0.3)
     except BaseException as error:  # noqa: BLE001
         sender_error = f"{type(error).__name__}: {error}"
     thread.join(timeout)
@@ -141,12 +150,16 @@ def run_once(
         "elapsed_s": round(elapsed, 2),
         "receiver_state": str(receiver.state),
     }
-    # Closing is part of the contract: the receiver must be able to shut down
-    # cleanly once the file is delivered.
-    try:
-        receiver.close(timeout=0.1, retries=3)
-    except BaseException as error:  # noqa: BLE001
-        errors["receiver_close"] = f"{type(error).__name__}: {error}"
+    detail["injected"] = {
+        side: {
+            "dropped": injector.dropped_packets,
+            "duplicated": injector.duplicated_packets,
+            "reordered": injector.reordered_packets,
+            "corrupted": injector.corrupted_packets,
+            "delayed": injector.delayed_packets,
+        }
+        for side, injector in (("sender", sender_injector), ("receiver", receiver_injector))
+    }
     receiver_state = receiver.state
     sender_socket.close()
     receiver_socket.close()
@@ -161,8 +174,8 @@ def run_once(
         target.read_bytes()
     ).digest():
         return False, "content mismatch", detail
-    if receiver_state is not ConnectionState.CLOSED:
-        return False, f"receiver state {receiver_state}", detail
+    if receiver_state is not ConnectionState.CLOSED or sender.state is not ConnectionState.CLOSED:
+        return False, f"connection states: sender={sender.state}; receiver={receiver_state}", detail
     return True, "", detail
 
 

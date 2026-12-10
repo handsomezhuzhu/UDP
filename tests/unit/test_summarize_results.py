@@ -84,6 +84,10 @@ class AggregateTests(unittest.TestCase):
             with aggregate.open(encoding="utf-8", newline="") as stream:
                 rows = list(csv.DictReader(stream))
             self.assertEqual({r["role"] for r in rows}, {"A", "B"})
+            with summary.open(encoding="utf-8", newline="") as stream:
+                header = next(csv.reader(stream))
+            self.assertIn("ack_delay_ms", header)
+            self.assertIn("delayed_acks", header)
 
 
 if __name__ == "__main__":
