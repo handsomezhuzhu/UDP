@@ -126,6 +126,23 @@ class DuplicateAckCountingTests(unittest.TestCase):
         self.assertEqual(session.fast_retransmitted_for, 10)
 
 
+    def test_window_updates_do_not_trigger_fast_retransmit(self) -> None:
+        session, _ = self._session()
+        self._fill_window(session)
+        for window in (60000, 61000, 62000):
+            session._on_ack(Packet(FLAG_ACK, 91, 1, 10, receive_window=window), 0.1)
+        self.assertEqual(session.duplicate_acks, 0)
+        self.assertIsNone(session.fast_retransmitted_for)
+
+    def test_duplicate_acks_do_not_retry_an_already_retransmitted_base(self) -> None:
+        session, _ = self._session()
+        self._fill_window(session)
+        session.sender.timeout_packets(1.0, 0.2)
+        for _ in range(3):
+            session._on_ack(Packet(FLAG_ACK, 91, 1, 10, receive_window=65536), 1.1)
+        self.assertEqual(session.sender.outstanding[10].retransmission_count, 1)
+        self.assertIsNone(session.fast_retransmitted_for)
+
     def test_no_duplicate_counting_without_outstanding_data(self) -> None:
         """A stale ACK with an empty window must not trigger a retransmit.
 

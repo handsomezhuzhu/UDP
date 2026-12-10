@@ -1074,6 +1074,7 @@ class TransferSession:
 
     def _on_ack(self, packet: Packet, now: float) -> bool:
         window_opened = packet.receive_window > self.peer_rwnd
+        window_changed = packet.receive_window != self.peer_rwnd
         self.peer_rwnd = packet.receive_window
         if self.send_metrics is not None:
             self.send_metrics.ack_packets_received += 1
@@ -1115,18 +1116,24 @@ class TransferSession:
         # counting those would trigger bogus retransmits of data that is
         # already acknowledged.
         advanced = self.sender.send_base != send_base_before
-        has_outstanding = bool(self.sender.outstanding)
+        base_segment = self.sender.outstanding.get(send_base_before)
         if (
             packet.flags == FLAG_ACK
             and not packet.payload
             and not advanced
-            and has_outstanding
+            and base_segment is not None
             and packet.ack_number == send_base_before
+            # A pure window update is flow control feedback. An SR ACK can
+            # still advertise a gap and a new window in the same datagram.
+            and (not window_changed or packet.sack_bitmap)
         ):
             self.duplicate_acks += 1
             if (
                 self.duplicate_acks == 3
                 and self.fast_retransmitted_for != packet.ack_number
+                # Late duplicates from the original send cannot prove that
+                # the RTO retransmission of this same base was lost.
+                and base_segment.retransmission_count == 0
             ):
                 self.fast_retransmitted_for = packet.ack_number
                 if self.controller is not None:
