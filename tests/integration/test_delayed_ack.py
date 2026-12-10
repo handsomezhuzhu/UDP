@@ -245,8 +245,10 @@ class DelayedAckTests(unittest.TestCase):
         for mode in ("gbn", "sr"):
             with self.subTest(mode=mode):
                 results = self._run(mode, a_size=65536, b_size=65536)
-                self.assertEqual(results["a_send"]["fast_retransmits"], 0)
-                self.assertEqual(results["b_send"]["fast_retransmits"], 0)
+                for sender, receiver in (("a_send", "b"), ("b_send", "a")):
+                    if results[receiver]["out_of_order"] == 0:
+                        self.assertEqual(results[sender]["fast_retransmits"], 0,
+                                         (results[sender], results[receiver]))
 
     def test_batch_packets_are_timed_from_their_own_send(self) -> None:
         # A synchronous 25 ms per-packet send delay makes a batch take

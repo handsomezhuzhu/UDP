@@ -150,11 +150,17 @@ class OutboundStream:
         if self.finished:
             return None
         try:
-            return next(self._records)
+            record = next(self._records)
         except StopIteration:
             self.finished = True
             self.close()
             return None
+        if record[0] == RecordKind.FILE_END:
+            # A full queue may contain FILE_END without leaving space for
+            # another next_record() call to discover StopIteration.
+            self.finished = True
+            self.close()
+        return record
 
     def close(self) -> None:
         """Release the underlying file handle.
@@ -711,9 +717,11 @@ class TransferSession:
             elif packet.flags & FLAG_DATA:
                 # Restart from the retransmission so a second lost final
                 # ACK can also be covered. FIN ends the grace period early.
-                if before(packet.sequence_number, self.connection.receive_next):
-                    deadline = time.monotonic() + linger / 1000.0
-                    self._send_ack()
+                if not before(packet.sequence_number, self.connection.receive_next):
+                    self.connection.pending_data = packet
+                    return
+                deadline = time.monotonic() + linger / 1000.0
+                self._send_ack()
                 self._clear_ack_state()
 
     def _receive_done(self) -> bool:
@@ -904,6 +912,7 @@ class TransferSession:
             self.receive_metrics.delayed_acks += 1
         self._send_ack()
         self._clear_ack_state()
+
     def _send_blocked_by_window(self) -> bool:
         """Return whether the peer window is what is holding the sender back.
 
@@ -1047,6 +1056,11 @@ class TransferSession:
         if packet.flags & FLAG_DATA:
             if self.inbound is None:
                 if not self._on_control_payload(packet.payload):
+                    # The first reverse DATA may itself carry the final ACK
+                    # for the current send direction.
+                    if self._send_done():
+                        self.connection.pending_data = packet
+                        return progressed
                     raise TransferError("received file data but no output file is configured")
                 self.ack_urgent = True
                 return True

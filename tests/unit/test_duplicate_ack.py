@@ -5,7 +5,7 @@ from pathlib import Path
 
 from rudp.connection import Connection
 from rudp.congestion_control import CongestionState
-from rudp.constants import FLAG_ACK
+from rudp.constants import FLAG_ACK, FLAG_DATA
 from rudp.file_transfer import TransferSession
 from rudp.config import Config, CongestionConfig, FaultInjectionConfig, TimerConfig, TransportConfig
 from rudp.packet import Packet
@@ -125,6 +125,15 @@ class DuplicateAckCountingTests(unittest.TestCase):
         # rising but (ack_number) is remembered so it cannot fire twice.
         self.assertEqual(session.fast_retransmitted_for, 10)
 
+
+    def test_piggybacked_ack_does_not_trigger_fast_retransmit(self) -> None:
+        session, _ = self._session()
+        self._fill_window(session)
+        for sequence in range(20, 25):
+            session._on_ack(Packet(FLAG_ACK | FLAG_DATA, 91, sequence, 10,
+                                   receive_window=65536, payload=b"reverse DATA"), 0.1)
+        self.assertIsNone(session.fast_retransmitted_for)
+        self.assertEqual(session.duplicate_acks, 0)
 
     def test_window_updates_do_not_trigger_fast_retransmit(self) -> None:
         session, _ = self._session()

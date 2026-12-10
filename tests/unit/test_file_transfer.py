@@ -39,6 +39,8 @@ class OutboundStreamTests(unittest.TestCase):
                 if payload is None:
                     break
                 records.append(payload)
+                if decode_record(payload).kind is RecordKind.FILE_END:
+                    self.assertTrue(stream.finished)
 
             kinds = [decode_record(payload).kind for payload in records]
             self.assertIn(RecordKind.META_PART, kinds)
