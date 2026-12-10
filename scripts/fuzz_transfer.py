@@ -183,7 +183,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iterations", type=int, default=30)
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument(
+        "--timeout", type=float, default=300.0,
+        help="per-transfer limit in seconds (tiny stop-and-wait segments under loss can exceed two minutes)",
+    )
     args = parser.parse_args(argv)
 
     rng = random.Random(args.seed)

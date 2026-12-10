@@ -109,6 +109,7 @@ class ListenerReuseTests(unittest.TestCase):
                             "sr",
                             "reno",
                         )
+                        connection.close(timeout=0.1, retries=10, time_wait=0.1)
                     finally:
                         client.close()
                 thread.join(timeout=60)
