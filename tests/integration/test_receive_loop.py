@@ -92,6 +92,14 @@ class ReceiveLoopTests(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertEqual(target.read_bytes(), source.read_bytes())
 
+    def test_receive_metrics_finish_before_the_retransmission_grace_period(self) -> None:
+        def check_metrics(session):
+            self.assertIsNotNone(session.receive_metrics.finished_at)
+            self.assertEqual(session.receive_metrics.bytes_delivered, 1024)
+
+        with mock.patch.object(TransferSession, "_linger", check_metrics):
+            self._one_way(make_config(), 1024)
+
     def test_sender_does_not_succeed_when_receiver_cannot_commit(self) -> None:
         # FILE_END must not be acknowledged before the file is verified and
         # moved into place; a failing os.replace() must fail the sender too.

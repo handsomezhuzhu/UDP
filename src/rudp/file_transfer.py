@@ -595,9 +595,12 @@ class TransferSession:
                 elif self._ack_due(now):
                     self._send_pending_ack(now)
                 if self._finished():
+                    # The file transfer is complete. The grace period serves
+                    # retransmissions and is reported in the CLI wall time,
+                    # not in the transfer duration used to calculate goodput.
+                    self._finalize()
                     if self.inbound is not None and not self.peer_fin:
                         self._linger()
-                    self._finalize()
                     return
                 if self.peer_fin and self.inbound is not None and not self.inbound.done:
                     raise TransferError("peer closed before sending the whole file")
