@@ -61,6 +61,8 @@ flush_new_data(now):
 
 控制报文 SYN 和 FIN 也要占用序号，但不计入应用 `bytes_in_flight`；它们有自己的控制定时器。
 
+`pending_queue` 必须一次填充到当前有效窗口，而不是每轮只取一条记录。实现中若每轮只排队一条，发送方将永远只有一个报文在途：滑动窗口、`cwnd` 增长和延迟 ACK 的「每两个报文一次确认」全部失效，吞吐量被锁死在「一个报文一个 RTT」。`TransferSession._flush_new_data()` 因此按 `min(peer_rwnd, window_packets × MSS)` 预填队列。
+
 ## 3. 停等协议
 
 停等模式只允许一个可靠报文处于未确认状态。
@@ -132,6 +134,10 @@ on_gbn_ack(ack, now):
 ```
 
 `ack_number` 是下一个期望序号，因此 ACK=ack 代表 `[send_base, ack)` 中的报文已确认。第一次 ACK 推进时，必须正确处理 `send_base` 等于 `ack` 的边界。
+
+**快速重传必须重发整个窗口**，不能只重发 `send_base`。GBN 接收方丢弃所有乱序报文，三个重复 ACK 同时证明了「基准报文丢失」和「其后报文都被丢弃」。只补发基准报文的话，接收方前进一个报文后会再次卡在它已经丢弃的数据上，只能等超时。实测：1% 丢包下只重发基准报文是 606 KB/s（每个丢失都要等 RTO），重发整个窗口后是 22.5 MB/s，超时数为 0。
+
+这也说明为什么 GBN 的重传代价随丢包率上升得比 SR 快：一次丢失要重发整个窗口，而 SR 只重发那一个报文。
 
 ### 4.2 接收方
 
@@ -323,7 +329,9 @@ SR 中如果 SACK 已经明确指出更早缺口，优先重传最早未确认�
 
 ### 7.1 RTT 样本
 
-发送方只使用“未被重传报文”的确认来更新 RTT。若报文发生过重传，收到它的 ACK 时不采集 RTT 样本，这就是 Karn 算法，避免无法判断 ACK 对应哪一次发送。
+发送方只使用「未被重传报文」的确认来更新 RTT。若报文发生过重传，收到它的 ACK 时不采集 RTT 样本，这就是 Karn 算法，避免无法判断 ACK 对应哪一次发送。
+
+实现见 `src/rudp/rto.py`：`RttEstimator.sample()` 只由从未重传过的报文段调用（`retransmission_count == 0`），退避由 `backoff()` 单独处理。
 
 ### 7.2 平滑估计
 
@@ -371,35 +379,49 @@ RTO = min(2 * RTO, RTO_MAX)
 rwnd = max(receive_capacity - receive_buffer_bytes, 0)
 ```
 
-接收端每次发送 ACK 时携带 `rwnd`。应用层消费缓存数据后，如果新窗口大于最近通告窗口的一半，或者从零窗口恢复，发送窗口更新 ACK。
+接收端每次发送 ACK 时携带 `rwnd`。应用层消费缓存数据后，如果新窗口足够让对端继续发送，就发送窗口更新 ACK。
 
-实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 记录已按序交付、但模拟消费者尚未读取的记录的到达时刻和字节数（记录本身已写入文件组装器，backlog 只负责窗口和耗时），每条记录按自身期限释放，backlog 清空前会话不算完成，`_buffered_bytes()` 返回 `backlog_bytes + SR 乱序缓存`，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
+实现（`src/rudp/file_transfer.py`）把「已交付但应用尚未消费」的字节也计入接收缓存：`TransferSession.backlog` 保存已按序交付、但被消费者延迟处理的记录，`ReceiveWindow` 同时统计 backlog 和 SR 乱序缓存，因此 `rwnd` 反映的是真实剩余空间，而不是只统计乱序包。
 
 窗口更新规则为：
 
 ```text
-if previous_rwnd == 0 and rwnd > 0:          send_window_update()
-elif rwnd - previous_rwnd >= 2 * MSS:        send_window_update()
+if previous_rwnd == 0:                       send_window_update()
 elif previous_rwnd < MSS <= rwnd:            send_window_update()
+elif rwnd - previous_rwnd >= threshold:      send_window_update()
 ```
 
-第三条覆盖接收缓存小于两个报文的情况：窗口从「放不下一个满载报文」恢复到「能放下」时增量可能低于 2 MSS，但发送方此时既不能发送、又因窗口非零而不会探测，不通告就会卡住。
+第三条的 `threshold` 取 `max(1, min(2 * MSS, capacity // 2))`。这里有两处容易写错：
 
-阈值取两个 MSS（本实现为 `2 * max_payload`），避免每消费一条记录就发一个 ACK。窗口更新是普通 ACK，不占序号，也不需要单独定时器。
+1. **阈值必须能被达到**。经典规则是「增长两个 MSS」，但如果接收缓存本身就小于两个 MSS，窗口永远增长不到这个量，更新 ACK 就永远不发。所以阈值要按缓存容量封顶。
+2. **必须处理「窗口非零但装不下下一条记录」的情形**。缓存刚好等于一个记录大小时，接收方通告的往往是个非零但不够的值（例如 447 字节，而下一条记录 512 字节）。此时不能只靠「从零窗口恢复」这一条规则，而要在窗口重新能容纳一个完整报文时（`previous < MSS <= rwnd`）立即更新。
+
+上述两条缺失时会出现真实死锁：发送方被非零但过小的窗口阻塞，探测定时器又只在 `peer_rwnd == 0` 时启动，双方都健康却只能等到空闲超时。这个死锁是随机化模糊测试（`scripts/fuzz_transfer.py`）发现的。
 
 `transport.consumer_delay_ms`（CLI 为 `--read-delay-ms`）让已交付记录在 backlog 中停留指定毫秒，用来模拟「接收方应用读得慢」的实验场景；对端因此会看到 `rwnd` 收缩、甚至降到一个 MSS 以下而暂停发送。
 
 ### 8.1 零窗口探测
 
 ```text
-blocked = (peer_rwnd == 0 and (pending or in_flight))        or (pending and not in_flight and peer_rwnd < len(pending[0]))
-if blocked:
-    if probe_timer.expired():
-        send PROBE | ACK with no payload
-        probe_timer.restart()
+if send_blocked_by_window() and has_more_to_send() and probe_timer.expired():
+    send PROBE | ACK with no payload
+    probe_timer.restart()
+```
+
+其中：
+
+```text
+send_blocked_by_window = peer_rwnd <= 0
+                         or (pending_queue and len(pending_queue[0]) > peer_rwnd)
+has_more_to_send       = pending_queue or outstanding or (outbound file not finished)
 ```
 
 第二个条件覆盖「窗口非零但装不下队首报文、且没有在途数据」：此时不会再有 ACK 返回，若恰好丢失了重新打开窗口的那条窗口更新 ACK，只有探测能恢复。探测包不占用数据序号、不增加 `bytes_in_flight`，但必须携带当前 ACK。本实现使用固定 1 s 间隔；若窗口在探测间隔内被窗口更新 ACK 打开，发送方不会等到探测就能继续发送。
+
+两个判定都必须包含额外的条件：
+
+- `has_more_to_send` 要包含「本地还有未读完的文件」，因为窗口可能在「确认了最后一个在途报文」的那个 ACK 上归零，此时队列和 `outstanding` 都为空，但文件远未传完；
+- `send_blocked_by_window` 不能只判断 `peer_rwnd == 0`，非零但装不下下一条记录的窗口同样阻塞发送，且更需要探测，因为没有任何数据在途会触发重传定时器。
 
 ## 9. 拥塞控制
 
@@ -465,6 +487,27 @@ state = CONGESTION_AVOIDANCE
 ```
 
 如果没有足够的重复 ACK 或实验中 ACK 位图导致重复 ACK 语义不稳定，可以先只实现超时减窗和 Reno 的快速重传，报告中明确限制。
+
+### 9.5 测量 Tahoe 与 Reno 的差异需要注意什么
+
+两者的差异只有一处：快速重传之后 `cwnd` 是降到 1 MSS（Tahoe）还是降到 `ssthresh + 3 MSS` 并进入快速恢复（Reno）。这个差异的代价与「传输总时间 / RTT」成反比。
+
+本项目的实测结论（详见 [测试规范](./testing.md) 的对比实验一节）：
+
+| 链路 | Tahoe | Reno | 结论 |
+| --- | ---: | ---: | --- |
+| 本机回环（RTT ≈ 0），5% 丢包 | 7.28 MB/s（中位） | 6.9 MB/s（中位） | 分不开，差异在噪声内 |
+| 40 ms 单向时延 + 5% 丢包（矩阵 `T3-cc-*`） | 22092 B/s（中位，σ=19） | 22743 B/s（中位，σ=58） | Reno 高 2.9%，两组样本无重叠 |
+
+解释：差异只体现在快速重传之后。回环上传输只经历几个往返，Tahoe 降回 1 MSS 后慢启动几个往返就补回来，窗口从未成为瓶颈；而 RTT 达到 80 ms 时，每个往返的窗口大小直接决定吞吐量，Tahoe 的「降回 1 MSS」代价就显现出来。
+
+要得到可解释的曲线，需要满足：
+
+1. 链路 RTT 远大于传输时间，让每个 RTT 的窗口大小真正限制吞吐量；
+2. 制造多次丢包，而不是一次；
+3. 用 `--trace` 导出 `cwnd` 序列，直接对比两条曲线的收敛过程，而不是只比总耗时。
+
+把回环数据写成「Reno 更快」是不成立的；反过来，只写「高时延下 Reno 更快」而不说明链路条件同样不完整。两组数据都应给出。
 
 ### 9.4 防止过度发送
 

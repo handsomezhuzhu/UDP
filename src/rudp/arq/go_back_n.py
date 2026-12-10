@@ -58,6 +58,12 @@ class GoBackNSender:
 
         return sum(len(segment.packet.payload) for segment in self.outstanding.values())
 
+    @property
+    def pending_bytes(self) -> int:
+        """Return how many bytes are queued but not yet assigned a sequence."""
+
+        return sum(len(payload) for payload in self.pending)
+
     def queue(self, data: bytes) -> None:
         """Queue application data, splitting it into DATA-sized chunks."""
 
@@ -133,16 +139,30 @@ class GoBackNSender:
         return acknowledged
 
     def fast_retransmit(self, now: float | None = None) -> list[Packet]:
-        """Retransmit only the missing base packet after three duplicate ACKs."""
+        """Retransmit the whole window after three duplicate ACKs.
 
-        segment = self.outstanding.get(self.send_base)
-        if segment is None:
+        A GBN receiver discards every out-of-order segment, so the duplicate
+        ACKs prove that the base packet is missing *and* that the packets after
+        it were thrown away. Retransmitting only the base would let the
+        receiver advance by exactly one segment and then stall again, waiting
+        for data it has already discarded - which is why GBN kept falling back
+        to a timeout on every loss. Retransmitting from the base is the same
+        action the timeout path takes, just triggered earlier.
+        """
+
+        if not self.outstanding:
             return []
         now = time.monotonic() if now is None else now
-        segment.last_sent_at = now
-        segment.retransmission_count += 1
-        self.retransmissions += 1
-        return [segment.packet]
+        packets: list[Packet] = []
+        sequence = self.send_base
+        while sequence != self.send_next:
+            segment = self.outstanding[sequence]
+            segment.last_sent_at = now
+            segment.retransmission_count += 1
+            packets.append(segment.packet)
+            sequence = add(sequence)
+        self.retransmissions += len(packets)
+        return packets
 
     def timeout_packets(self, now: float | None = None, rto: float = 1.0) -> list[Packet]:
         """Return all unacknowledged packets when the base timer expires."""

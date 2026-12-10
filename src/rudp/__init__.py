@@ -12,7 +12,7 @@ from .options import OptionError
 from .packet import Packet, PacketError
 from .rto import RttEstimator
 
-__version__ = "0.5.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "Config",

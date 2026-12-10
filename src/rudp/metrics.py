@@ -12,6 +12,24 @@ import time
 SAMPLE_INTERVAL_S = 0.01
 MAX_SAMPLES = 4000
 
+# Below this duration a loopback transfer is dominated by clock granularity and
+# process start-up, so its bytes/second is noise rather than throughput.
+MIN_GOODPUT_DURATION_S = 0.001
+
+
+def _now() -> float:
+    """High-resolution timestamp for measurements.
+
+    ``time.monotonic()`` is the right clock for protocol timers, but on
+    Windows it is backed by ``GetTickCount64`` with a ~15.6 ms granularity.
+    A 256 KiB loopback transfer finishes in about one tick, so duration was
+    recorded as either 0 ms or exactly 16 ms and the derived goodput was
+    meaningless. ``perf_counter()`` has sub-microsecond resolution there and
+    is equally immune to wall-clock adjustments, which is all reporting needs.
+    """
+
+    return time.perf_counter()
+
 
 @dataclass(slots=True)
 class WindowSample:
@@ -28,7 +46,7 @@ class TransferMetrics:
     role: str = "?"
     mode: str = "stop"
     cc: str = "none"
-    started_at: float = field(default_factory=time.monotonic)
+    started_at: float = field(default_factory=_now)
     finished_at: float | None = None
     bytes_total: int = 0
     bytes_delivered: int = 0
@@ -47,6 +65,7 @@ class TransferMetrics:
     out_of_order: int = 0
     checksum_errors: int = 0
     unknown_packets: int = 0
+    window_violations: int = 0
     retransmissions: int = 0
     fast_retransmits: int = 0
     timeouts: int = 0
@@ -76,7 +95,7 @@ class TransferMetrics:
         a burst of ACKs cannot push the trace into the megabytes.
         """
 
-        elapsed = time.monotonic() - self.started_at
+        elapsed = _now() - self.started_at
         if self.window_series:
             last = self.window_series[-1].elapsed_ms
             if elapsed * 1000.0 - last < SAMPLE_INTERVAL_S * 1000.0:
@@ -105,17 +124,29 @@ class TransferMetrics:
 
     @property
     def duration_s(self) -> float:
-        end = self.finished_at if self.finished_at is not None else time.monotonic()
+        end = self.finished_at if self.finished_at is not None else _now()
         return max(0.0, end - self.started_at)
 
     def finish(self) -> None:
         if self.finished_at is None:
-            self.finished_at = time.monotonic()
+            self.finished_at = _now()
 
     def summary(self) -> dict[str, object]:
         self.finish()
         duration = self.duration_s
-        goodput = self.bytes_delivered / duration if duration > 0 else 0.0
+        # Goodput is defined on delivered application bytes. Two degenerate
+        # cases must not produce a number:
+        #   * a receiver that never decoded FILE_META reports 0 delivered;
+        #   * a loopback run can finish inside the clock's useful resolution,
+        #     making the quotient explode into tens of MB/s that say nothing
+        #     about the protocol.
+        # Both used to emit a real-looking value that then dragged every
+        # downstream median towards zero average or towards noise.
+        goodput = (
+            self.bytes_delivered / duration
+            if duration >= MIN_GOODPUT_DURATION_S and self.bytes_delivered > 0
+            else None
+        )
         rtts = self.rtt_samples_ms
         return {
             "role": self.role,
@@ -124,7 +155,7 @@ class TransferMetrics:
             "duration_ms": round(duration * 1000.0, 3),
             "bytes_total": self.bytes_total,
             "bytes_delivered": self.bytes_delivered,
-            "goodput_bytes_per_s": round(goodput, 3),
+            "goodput_bytes_per_s": None if goodput is None else round(goodput, 3),
             "bytes_sent": self.bytes_sent,
             "bytes_received": self.bytes_received,
             "data_packets_sent": self.data_packets_sent,
@@ -140,6 +171,7 @@ class TransferMetrics:
             "out_of_order": self.out_of_order,
             "checksum_errors": self.checksum_errors,
             "unknown_packets": self.unknown_packets,
+            "window_violations": self.window_violations,
             "rwnd_min": self.rwnd_min,
             "rwnd_max": self.rwnd_max,
             "cwnd_min": self.cwnd_min,

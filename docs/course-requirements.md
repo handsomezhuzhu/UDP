@@ -74,7 +74,7 @@ socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 | 技术报告 PDF | 设计思路、设计原理、设计依据、通信方法、实施方法、代码流程图、运行结果分析、问题和解决方案 | `docs/` 设计文档、后续 `report/` |
 | 源代码包 | 按运行点 A、B 区分打包的全部源代码 | `src/`、后续 `submission/A` 和 `submission/B` |
 | PPT | 不超过 10 分钟的技术方案分享 | 后续 `presentation/` |
-| 成员贡献 | 清楚标注每位成员承担的工作 | 待补充 `docs/contribution.md` |
+| 成员贡献 | 清楚标注每位成员承担的工作 | `docs/contribution.md` |
 | 压缩包 | 文件名使用“组号-组长姓名.zip”，内部包含 PDF 技术报告、PPT、成员贡献和代码文件夹 | 后续 `submission/` |
 
 PDF 中还要求清楚标注每位成员的贡献。不能只在 Git 提交记录中隐含体现，最终材料中需要单独提供贡献说明。
@@ -95,26 +95,43 @@ PDF 中还要求清楚标注每位成员的贡献。不能只在 Git 提交记�
 
 ### 实验和分析
 
-- [ ] 有无丢包基线实验（脚本与配置已就绪，原始数据待运行归档）。
-- [ ] 有随机丢包实验（同上）。
-- [ ] 有 ACK 丢失实验（同上）。
-- [ ] 有乱序和抖动实验（乱序已支持；抖动需 `tc netem`）。
-- [ ] 有带宽或拥塞条件实验（需 `tc netem`，注入器不模拟带宽）。
-- [ ] 有双向同时传输实验（脚本支持 `--duplex`，数据待归档）。
-- [ ] 有 GBN 与 SR 或不同重传策略的对比（两者均可运行，数据待归档）。
-- [ ] 有拥塞窗口和接收窗口曲线（指标已采集，绘图待做）。
-- [ ] 每项结果有原始数据和可复现命令（脚本已提供，结果目录待填充）。
+- [x] 有无丢包基线实验（`T0-ideal-*`，`configs/no_loss.json`）。
+- [x] 有随机丢包实验（`T1-arq-*` 1%、`T2-arq-*` 5%）。
+- [x] 有 ACK 丢失实验（`tests/integration/test_stop_and_wait.py` 丢弃首个 ACK；`configs/loss-*.json` 的 `ack_drop_rate`）。
+- [x] 有乱序实验（`T4-reorder`，`configs/reorder-10pct.json`，10% 乱序）。
+- [x] 有抖动实验（`T3-jitter`，`configs/jitter.json` 的 `delay_ms` + `jitter_ms`）。
+- [ ] 有带宽限制实验（需 `tc netem` 限速；注入器不模拟带宽，不能声称已具备——抖动已由注入器支持，带宽仍不可以）。
+- [x] 有双向同时传输实验（`T8-duplex`，`--duplex`）。
+- [x] 有 GBN 与 SR 的对比（`T1-arq-*` / `T2-arq-*` 成对运行，同一拥塞算法）。
+- [x] 有 Tahoe 与 Reno 的对比（`T3-cc-*`，高时延链路上差异可复现）。
+- [x] 有拥塞窗口和接收窗口曲线（`--trace` 输出序列，`scripts/plot_windows.py --compare` 出图）。
+- [x] 每项结果有原始数据和可复现命令（`scripts/run_scenario.py` / `run_matrix.py` / `summarize_results.py`）。
 
 ### 提交和答辩
 
 - [ ] 技术报告包含代码流程图和运行结果分析。
-- [x] A、B 源代码可以按运行点单独说明和运行。
+- [x] A、B 源代码可以按运行点单独说明和运行（`scripts/package_submission.py` 生成 A/ 与 B/，解压后实测可传输）。
 - [ ] PPT 控制在 10 分钟以内。
-- [ ] 成员贡献单独列出（`docs/contribution.md`，待补充）。
+- [x] 成员贡献单独列出（`docs/contribution.md`）。
 - [ ] 最终压缩包文件名符合老师要求。
 - [ ] 最终压缩包命名为“组号-组长姓名.zip”。
 - [ ] 演示时能说明为什么 UDP 之上需要序号、ACK、窗口和重传。
 - [ ] 演示时能展示一次真实丢包后的恢复过程（可用 `configs/loss-5pct.json` 现场演示）。
+
+### 4.1 勾选依据
+
+`[x]` 表示仓库中已有实现与自动化证据，可以用一条命令复现；`[ ]` 表示需要人工完成（报告、PPT、答辩），或需要 `tc netem` 这类仓库外条件，不能仅凭代码存在就勾选。
+
+| 项目 | 复现命令 |
+| --- | --- |
+| 协议与代码 | `python -m unittest discover -s tests -v`（140 个用例） |
+| 全部场景实验 | `python scripts/run_matrix.py --matrix configs/matrix.json` |
+| 统计表 | `python scripts/summarize_results.py --input results/raw --aggregate results/tables/aggregate.csv` |
+| 窗口曲线 | `python scripts/plot_windows.py --input results/raw --compare --compare-prefix 2` |
+| 随机化回归 | `python scripts/fuzz_transfer.py --iterations 40 --seed 7` |
+| 提交打包 | `python scripts/package_submission.py --group 12 --leader 林洪宽 --check` |
+
+`package_submission.py --check` 会明确列出仍缺的材料（报告 PDF、PPT），并在缺失时返回非零——提交前运行它即可知道还差什么。
 
 ### 4.1 勾选依据
 

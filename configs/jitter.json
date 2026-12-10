@@ -1,0 +1,33 @@
+{
+  "transport": {
+    "max_payload": 1200,
+    "receive_buffer_bytes": 65536,
+    "window_packets": 32,
+    "max_retransmissions": 40,
+    "idle_timeout_ms": 60000
+  },
+  "timer": {
+    "initial_rto_ms": 800,
+    "min_rto_ms": 200,
+    "max_rto_ms": 4000,
+    "ack_delay_ms": 0,
+    "time_wait_ms": 300,
+    "linger_ms": 1000
+  },
+  "congestion": {
+    "initial_cwnd_packets": 8,
+    "initial_ssthresh_packets": 24,
+    "algorithm": "reno"
+  },
+  "fault_injection": {
+    "enabled": true,
+    "seed": 13,
+    "drop_rate": 0.01,
+    "ack_drop_rate": 0.01,
+    "duplicate_rate": 0.0,
+    "reorder_rate": 0.0,
+    "corrupt_rate": 0.0,
+    "delay_ms": 20,
+    "jitter_ms": 40
+  }
+}

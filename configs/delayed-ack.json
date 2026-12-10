@@ -10,8 +10,8 @@
     "initial_rto_ms": 1000,
     "min_rto_ms": 200,
     "max_rto_ms": 3000,
-    "ack_delay_ms": 10,
-    "time_wait_ms": 6000,
+    "ack_delay_ms": 40,
+    "time_wait_ms": 250,
     "linger_ms": 1500
   },
   "congestion": {
@@ -20,10 +20,10 @@
     "algorithm": "reno"
   },
   "fault_injection": {
-    "enabled": true,
+    "enabled": false,
     "seed": 1,
-    "drop_rate": 0.01,
-    "ack_drop_rate": 0.01,
+    "drop_rate": 0.0,
+    "ack_drop_rate": 0.0,
     "duplicate_rate": 0.0,
     "reorder_rate": 0.0,
     "corrupt_rate": 0.0,

@@ -102,7 +102,7 @@ ReceiveState
     receive_buffer_bytes 当前缓存字节数
     receive_capacity     接收缓存总容量
     delivered_offset     已交付应用层的字节位置
-    ack_pending          是否需要发送 ACK
+    ack_urgent/deferred  立即确认或等待合并的 DATA
     last_ack_sent        最近发送的 ACK 值
 ```
 
@@ -185,6 +185,12 @@ on_timers(now)             # 重传、RTO 退避、零窗口探测
 4. 文件交付后进入 `linger` 阶段，继续应答对端重传并等待 FIN，防止最后一个 ACK 丢失造成假失败。
 
 `Connection` 层只负责握手、关闭和 `_send` 封装（含故障注入），不参与 ARQ 与窗口决策。
+
+## 5.2 socket 的所有权
+
+`Connection` 默认在 `close()` 里关闭 socket，这适合「一个连接一个端口」的客户端。服务端如果复用一个监听 socket 连续服务多个连接，必须调用 `close(close_socket=False)`：否则第一次关闭就把监听 socket 释放掉，后续 `accept()` 会失败，客户端看到的是 `ConnectionResetError`。
+
+这一点在文档里写明之前是隐式行为：接口没有说明谁拥有 socket，出了问题也很难定位。集成测试 `test_listener_reuse.py` 用一个监听 socket 连续服务三个连接来固定这个契约。
 
 ## 6. 核心接口
 

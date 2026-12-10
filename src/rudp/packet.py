@@ -11,6 +11,7 @@ from .constants import (
     KNOWN_FLAGS,
     MAGIC,
     MAX_PAYLOAD,
+    WIRE_MAX_PAYLOAD,
     VERSION,
 )
 
@@ -71,8 +72,15 @@ def _pack_header(packet: Packet, checksum: int) -> bytes:
     )
 
 
-def encode(packet: Packet, max_payload: int = MAX_PAYLOAD) -> bytes:
-    """Encode a packet, including its CRC32 checksum."""
+def encode(packet: Packet, max_payload: int = WIRE_MAX_PAYLOAD) -> bytes:
+    """Encode a packet, including its CRC32 checksum.
+
+    ``max_payload`` defaults to the largest payload a UDP datagram can carry
+    (:data:`WIRE_MAX_PAYLOAD`), not to the recommended 1200 bytes: a codec
+    should reject only what the wire format cannot represent. The usable
+    limit is a configuration decision, enforced when the config is loaded and
+    negotiated in the handshake.
+    """
 
     _validate_packet(packet, max_payload)
     header_without_checksum = _pack_header(packet, checksum=0)
@@ -80,7 +88,7 @@ def encode(packet: Packet, max_payload: int = MAX_PAYLOAD) -> bytes:
     return _pack_header(packet, checksum) + packet.payload
 
 
-def decode(datagram: bytes, max_payload: int = MAX_PAYLOAD) -> Packet:
+def decode(datagram: bytes, max_payload: int = WIRE_MAX_PAYLOAD) -> Packet:
     """Decode and validate a version 1 packet."""
 
     if len(datagram) < HEADER_SIZE:

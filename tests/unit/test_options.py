@@ -26,6 +26,17 @@ class HandshakeOptionTests(unittest.TestCase):
     def test_empty_payload_is_a_legacy_peer(self) -> None:
         self.assertIsNone(decode(b""))
 
+    def test_small_receive_buffer_shrinks_the_negotiated_payload(self) -> None:
+        """A window smaller than one segment would never accept a packet."""
+
+        local = NegotiatedOptions(max_payload=1200, receive_buffer_bytes=1200, arq_mode=2)
+        peer = NegotiatedOptions(max_payload=1200, receive_buffer_bytes=100, arq_mode=2)
+
+        result = negotiate(local, peer)
+
+        self.assertEqual(result.receive_buffer_bytes, 100)
+        self.assertEqual(result.max_payload, 100)
+
     def test_negotiation_uses_smaller_windows_and_requires_same_arq(self) -> None:
         local = NegotiatedOptions(
             max_payload=1200,

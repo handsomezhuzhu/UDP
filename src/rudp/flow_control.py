@@ -21,14 +21,27 @@ class ReceiveWindow:
         return max(0, self.available_bytes)
 
     def reserve(self, byte_count: int) -> bool:
-        """Reserve buffer space for a received segment."""
+        """Reserve buffer space for a received segment.
+
+        Returns ``False`` when the sender would exceed the advertised window.
+        The caller has already accepted the data at that point, so the normal
+        response is to count a protocol violation and keep the window pinned
+        at zero rather than to drop a segment that was already stored.
+        """
 
         if byte_count < 0:
             raise ValueError("byte_count cannot be negative")
-        if byte_count > self.advertised_window:
+        if byte_count > self.available_bytes:
             return False
         self.buffered_bytes += byte_count
         return True
+
+    def force_reserve(self, byte_count: int) -> None:
+        """Account for accepted data even if it overflows the window."""
+
+        if byte_count < 0:
+            raise ValueError("byte_count cannot be negative")
+        self.buffered_bytes += byte_count
 
     def consume(self, byte_count: int) -> None:
         """Release bytes after the application consumes delivered data."""

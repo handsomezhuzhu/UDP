@@ -69,7 +69,9 @@ class GoBackNTests(unittest.TestCase):
         self.assertEqual(sender.in_flight_bytes, 200)
         self.assertEqual(sender.pending, [b"a" * 50])
 
-    def test_fast_retransmit_only_sends_the_base(self) -> None:
+    def test_fast_retransmit_resends_the_whole_window(self) -> None:
+        """GBN discards out-of-order data, so the whole window is lost."""
+
         sender = GoBackNSender(
             connection_id=1, initial_sequence=10, window_packets=3, max_payload=1
         )
@@ -78,9 +80,10 @@ class GoBackNTests(unittest.TestCase):
 
         packets = sender.fast_retransmit(now=1.1)
 
-        self.assertEqual([packet.sequence_number for packet in packets], [10])
-        self.assertEqual(sender.retransmissions, 1)
+        self.assertEqual([packet.sequence_number for packet in packets], [10, 11, 12])
+        self.assertEqual(sender.retransmissions, 3)
         self.assertEqual(sender.outstanding[10].retransmission_count, 1)
+        self.assertEqual(sender.outstanding[12].retransmission_count, 1)
 
     def test_receiver_delivers_only_in_order(self) -> None:
         receiver = GoBackNReceiver(initial_sequence=10)

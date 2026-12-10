@@ -10,7 +10,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from plot_windows import main as plot_main  # noqa: E402
-from plot_windows import read_trace, render_svg  # noqa: E402
+from plot_windows import (  # noqa: E402
+    _group_key,
+    read_trace,
+    render_comparison,
+    render_svg,
+)
 
 
 class WindowSeriesTests(unittest.TestCase):
@@ -87,6 +92,75 @@ class PlotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.assertEqual(plot_main(["--input", str(root), "--output", str(root)]), 1)
+
+
+class ComparisonTests(unittest.TestCase):
+    def test_comparison_puts_every_series_on_one_chart(self) -> None:
+        series = [
+            ("tahoe-r1", [{"t": 0.0, "cwnd": 1200.0, "rwnd": 65536.0, "flight": 0.0},
+                          {"t": 50.0, "cwnd": 4800.0, "rwnd": 65536.0, "flight": 1200.0}]),
+            ("reno-r1", [{"t": 0.0, "cwnd": 2400.0, "rwnd": 65536.0, "flight": 0.0},
+                         {"t": 50.0, "cwnd": 9600.0, "rwnd": 65536.0, "flight": 2400.0}]),
+        ]
+
+        svg = render_comparison(series, "tahoe vs reno")
+
+        root = ET.fromstring(svg)
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertEqual(svg.count("<polyline"), 2)
+        self.assertIn("tahoe vs reno", svg)
+        self.assertIn("tahoe-r1", svg)
+        self.assertIn("reno-r1", svg)
+
+    def test_comparison_handles_no_data(self) -> None:
+        root = ET.fromstring(render_comparison([], "empty"))
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+
+    def test_group_key_collapses_variants(self) -> None:
+        self.assertEqual(_group_key("T3-cc-tahoe", None), "T3-cc-tahoe")
+        self.assertEqual(_group_key("T3-cc-tahoe", 2), "T3-cc")
+        self.assertEqual(_group_key("T3-cc-reno", 2), "T3-cc")
+        # A prefix longer than the name must not raise or truncate wrongly.
+        self.assertEqual(_group_key("T0", 5), "T0")
+
+    def test_compare_mode_writes_one_chart_per_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for run, cwnd in (
+                ("T3-cc-tahoe-sr-tahoe-r1", 4000),
+                ("T3-cc-reno-sr-reno-r1", 8000),
+            ):
+                run_dir = root / "raw" / run
+                run_dir.mkdir(parents=True)
+                (run_dir / "a-window.csv").write_text(
+                    "elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes\n"
+                    f"0.000,1000,65536,0\n10.000,{cwnd},65536,1000\n",
+                    encoding="utf-8",
+                )
+                # A receiver trace must be skipped, not flat-lined into the chart.
+                (run_dir / "b-window.csv").write_text(
+                    "elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes\n"
+                    "0.000,0,65536,0\n",
+                    encoding="utf-8",
+                )
+            figures = root / "figures"
+
+            code = plot_main(
+                [
+                    "--input", str(root / "raw"),
+                    "--output", str(figures),
+                    "--compare",
+                    "--compare-prefix", "2",
+                ]
+            )
+
+            self.assertEqual(code, 0)
+            charts = sorted(figures.glob("compare-*.svg"))
+            self.assertEqual(len(charts), 1)
+            svg = charts[0].read_text(encoding="utf-8")
+            ET.fromstring(svg)
+            # Two senders, and no zero-valued receiver line.
+            self.assertEqual(svg.count("<polyline"), 2)
 
 
 if __name__ == "__main__":

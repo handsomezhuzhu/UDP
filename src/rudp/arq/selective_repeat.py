@@ -41,16 +41,25 @@ class SelectiveRepeatSender:
         self.retransmissions = 0
         self.last_acked_bytes = 0
         self.last_acked_segments: list[SelectiveSegment] = []
+        self._in_flight_bytes = 0
 
     @property
     def in_flight_bytes(self) -> int:
-        """Return bytes that are neither cumulatively nor selectively ACKed."""
+        """Return bytes that are neither cumulatively nor selectively ACKed.
 
-        return sum(
-            len(segment.packet.payload)
-            for segment in self.outstanding.values()
-            if not segment.acknowledged
-        )
+        Kept as a running counter: the send loop asks for this on every
+        iteration, and recomputing a sum over the whole outstanding window
+        there dominated the profile on a clean link (the window is up to 32
+        segments and the loop runs thousands of times per transfer).
+        """
+
+        return self._in_flight_bytes
+
+    @property
+    def pending_bytes(self) -> int:
+        """Return how many bytes are queued but not yet assigned a sequence."""
+
+        return sum(len(payload) for payload in self.pending)
 
     def queue(self, data: bytes) -> None:
         if not data:
@@ -88,6 +97,7 @@ class SelectiveRepeatSender:
                 payload=payload,
             )
             self.outstanding[self.send_next] = SelectiveSegment(packet, now, now)
+            self._in_flight_bytes += len(payload)
             packets.append(packet)
             self.send_next = add(self.send_next)
         return packets
@@ -108,6 +118,7 @@ class SelectiveRepeatSender:
             segment = self.outstanding.get(sequence)
             if segment is not None and not segment.acknowledged:
                 segment.acknowledged = True
+                self._in_flight_bytes -= len(segment.packet.payload)
                 self.last_acked_segments.append(segment)
                 self.last_acked_bytes += len(segment.packet.payload)
                 acknowledged.append(sequence)
@@ -119,6 +130,7 @@ class SelectiveRepeatSender:
                 segment = self.outstanding.get(sequence)
                 if segment is not None and not segment.acknowledged:
                     segment.acknowledged = True
+                    self._in_flight_bytes -= len(segment.packet.payload)
                     self.last_acked_segments.append(segment)
                     self.last_acked_bytes += len(segment.packet.payload)
                     acknowledged.append(sequence)
@@ -198,9 +210,17 @@ class SelectiveRepeatReceiver:
         return delivered
 
     def sack_bitmap(self) -> int:
+        """Build the SACK bitmap from the buffered sequences.
+
+        Iterating the buffer instead of all 32 bit positions costs O(buffered)
+        rather than O(32) per ACK. On a clean link the buffer is empty, so the
+        common case became a single length check; with a loss it is bounded by
+        the receive window, which is at most 32 anyway.
+        """
+
         bitmap = 0
-        for bit in range(SACK_BITS):
-            sequence = add(self.receive_next, bit + 1)
-            if sequence in self.buffer:
-                bitmap |= 1 << bit
+        for sequence in self.buffer:
+            distance_from_next = distance(self.receive_next, sequence)
+            if 1 <= distance_from_next <= SACK_BITS:
+                bitmap |= 1 << (distance_from_next - 1)
         return bitmap

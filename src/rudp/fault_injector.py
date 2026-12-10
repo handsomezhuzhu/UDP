@@ -18,11 +18,16 @@ class FaultInjector:
         self.duplicated_packets = 0
         self.reordered_packets = 0
         self.held_packets = 0
+        self.delayed_packets = 0
         self._held: bytes | None = None
 
     def _emit(self, sock: socket.socket, datagram: bytes, peer: tuple[str, int]) -> int:
-        if self.config.delay_ms > 0:
-            time.sleep(self.config.delay_ms / 1000)
+        delay = self.config.delay_ms
+        if self.config.jitter_ms > 0:
+            delay += self.random.uniform(0.0, self.config.jitter_ms)
+        if delay > 0:
+            time.sleep(delay / 1000)
+            self.delayed_packets += 1
 
         outgoing = datagram
         if self.random.random() < self.config.corrupt_rate and outgoing:

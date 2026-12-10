@@ -22,6 +22,7 @@
 | U-WIRE-01 | 编解码 | 合法头部和 Payload 编码后能完全解码 |
 | U-WIRE-02 | 编解码 | 改动任意字节后 CRC32 校验失败 |
 | U-WIRE-03 | 编解码 | 过短、长度不一致、未知版本均返回错误 |
+| U-WIRE-04 | 编解码 | 默认上限是协议上限（可编码 9000 字节），超过 UDP 数据报容量才拒绝（`test_packet.py`） |
 | U-SEQ-01 | 序号 | 普通序号先后比较正确 |
 | U-SEQ-02 | 序号 | `0xffffffff` 回绕到 `0` 后窗口判断正确 |
 | U-ACK-01 | ACK | 累计 ACK 推进多个发送缓存条目 |
@@ -42,9 +43,17 @@
 | U-CC-03 | 拥塞控制 | Reno 快速恢复状态转移正确 |
 | U-FLOW-01 | 流量控制 | 接收缓存满时通告零窗口 |
 | U-FLOW-02 | 流量控制 | 窗口恢复后发送方继续发送 |
+| U-ACK-04 | 延迟 ACK | 延迟为 0 时立即确认；延迟为正时首包挂起、次包立即确认；乱序包立即确认；`ack_deadline` 参与 `next_wait()`（`test_delayed_ack.py`） |
+| U-ACK-05 | 重复 ACK | 仅 SACK 进展的 ACK 仍计为重复；累计推进才清零；同一 `ack_number` 只触发一次快速重传（`test_duplicate_ack.py`） |
+| U-APP-02 | 应用记录 | CONTROL 命令编解码往返；空 Body、未知命令、错误类型均被拒绝（`test_control_records.py`） |
+| U-APP-03 | 应用记录 | 收到 CANCEL 立即失败并删除临时文件；STATUS 接受但忽略（`test_control_records.py`） |
+| U-APP-04 | 应用记录 | 元数据超过一个 payload 时切成 META_PART，拼接后大小与摘要不变（`test_file_transfer.py`） |
 | U-FAULT-01 | 故障注入 | 全丢包率不发包、重复与乱序顺序正确（`test_fault_injector.py`） |
 | U-METRIC-01 | 指标 | 摘要含吞吐量与 RTT 统计，可落盘（`test_metrics.py`） |
 | U-CONF-01 | 配置 | 合法配置加载、非法参数与 BOM 处理（`test_config.py`） |
+| U-CONF-02 | 配置 | `max_payload` 超过 1200 时发出分片警告，等于 1200 时不警告（`test_config.py`） |
+| U-OPT-04 | 握手选项 | 接收缓存小于一个报文时收缩协商出的 `max_payload`（`test_options.py`） |
+| U-APP-01 | 应用记录 | `FILE_META` 放不进单个 Payload 时本地报错并说明所需字节数（`test_file_transfer.py`） |
 
 ### 2.2 双端集成测试
 
@@ -64,14 +73,27 @@
 | I-DATA-07 | DATA 乱序 | SR 缓存后恢复，哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-08 | 顺序双向传输 | 两个方向先后完成且哈希一致 | `test_windowed_transfer.py` |
 | I-DATA-09 | 同时双向传输 | 同一 socket 双向并行完成且哈希一致 | `test_windowed_transfer.py` |
+| I-DATA-10 | 延迟 ACK 传输 | 20 ms 延迟下传输成功、无多余超时，且 ACK 数少于 DATA 数 | `test_delayed_ack.py` |
+| I-ERR-01 | 本地配置错误 | 发送端建不起传输时发 RST，对端立刻失败而不是等空闲超时 | `test_windowed_transfer.py` |
+| I-ERR-02 | 重传上限触发 | 发送 3 次 RST，对端在毫秒级失败并收到原因，而不是等空闲超时 | `test_failure_propagation.py` |
+| I-FLOW-04 | 暂停与恢复 | `PAUSE` 后发送端字节数停止增长，`RESUME` 后传完且哈希一致 | `test_pause_resume.py` |
+| I-FLOW-05 | 跨线程控制请求 | 另一线程以 1 kHz 交替 pause/resume 不破坏队列，传输仍完成 | `test_concurrent_control.py` |
+| I-FLOW-06 | 跨线程取消 | 另一线程取消 1 MiB 传输，接收端立即失败并删除临时文件 | `test_concurrent_control.py` |
+| I-FLOW-07 | 接收缓存恰好一个记录 | 发送方被「窗口装不下下一条记录」阻塞时靠探测/窗口更新恢复，不等到空闲超时 | `test_tiny_window.py` |
+| I-DATA-11 | 报文损坏 | 25% 损坏率下握手仍能建立并完成传输，坏包计入 `checksum_errors` 且不交付 | `test_corruption.py` |
+| I-DATA-12 | 极小 payload | `max_payload = 43` 时元数据分片、文件仍能完整传输（`test_windowed_transfer.py`） |
+| I-CONN-04 | 重复 SYN-ACK | 已建立后再收到 SYN-ACK 会重发最终 ACK | `test_corruption.py` |
+| I-CONN-05 | 一个监听 socket 服务多连接 | `close(close_socket=False)` 后 socket 仍可用 | `test_listener_reuse.py` |
 | I-CLOSE-01 | FIN 丢失 | 关闭流程重传并结束 | `test_flow_control.py` |
-| I-CLOSE-02 | 同时关闭 | 双端在有限时间内退出并关闭 socket | `test_flow_control.py` |
+| I-CLOSE-02 | 同时关闭 | 双端先互认 FIN 再进 `TIME-WAIT`，一个往返内完成 | `test_flow_control.py` |
+| I-CLOSE-03 | TIME-WAIT 内重传 FIN | 关窗前的重复 FIN 会收到新的 ACK | `test_flow_control.py` |
 | I-FLOW-01 | 接收方慢读 | 发送方受 `rwnd` 限制，不无限增加缓存 | `test_flow_control.py` |
 | I-FLOW-02 | 接收方零窗口 | 发送方暂停数据并通过 PROBE 或窗口更新恢复 | `test_flow_control.py` |
+| I-FLOW-03 | 窗口关闭且无在途数据 | 文件未读完时仍持续发送 PROBE | `test_flow_control.py` |
 | I-LOOP-01 | 接收循环边界 | 接收缓存小于两个报文时不卡死；窗口更新 ACK 丢失时靠探测恢复；慢消费者期限不因 `FILE_END` 被跳过；接收方落盘失败时发送方不能报告成功；顺序双向传输时已完成的会话不读取下一轮的首包 | `test_receive_loop.py` |
 | I-DACK-01 | 延迟 ACK | 按序 DATA 两两合并确认、ACK 数下降；单个 DATA 在 `ack_delay_ms` 后确认；乱序、1% 丢包和混合配置双向传输哈希一致；停等模式不延迟 | `test_delayed_ack.py` |
 
-上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）也有用例：两侧同时 `close()` 时都收不到自己 FIN 的 ACK，会退化为重试耗尽，测试断言的是「有限时间内结束且两端 socket 都已关闭」，而不是优雅的四次挥手。这一点必须在报告里如实说明，不能声称实现了完整的 TIME-WAIT 流程。
+上表中 `I-CLOSE-01`、`I-FLOW-01`、`I-FLOW-02` 已有自动化用例（`tests/integration/test_flow_control.py`）：丢掉第一个 FIN 后 `close()` 必须重传并完成；慢消费者场景下发送方必须观察到 `rwnd` 收缩到 0 且不能靠超时推进；零窗口时 `PROBE | ACK` 必须真的发出。`I-CLOSE-02`（双方同时关闭）与 `I-CLOSE-03`（TIME-WAIT 内重传 FIN）也有用例。同时关闭必须先确认对端的 FIN 再等自己的 ACK；测试断言一个往返内完成（<300 ms），而重试退避至少要 3×100 ms。TIME-WAIT 时长默认 250 ms 并在文档中说明了它不是 TCP 的 2×MSL，报告应如实引用这两个数字。
 
 ### 2.3 测试命令
 
@@ -83,6 +105,23 @@ python -m unittest discover -s tests -v
 ```
 
 集成测试全部使用真实 `127.0.0.1` UDP socket，不依赖 mock socket。故障场景通过覆写 `FaultInjector.transmit` 的测试子类实现确定性丢包，不依赖随机概率。
+
+### 2.4 随机化端到端模糊测试
+
+手写用例只能覆盖事先想到的组合。`scripts/fuzz_transfer.py` 在整个配置空间里随机采样：ARQ 模式、`max_payload`、接收缓存、窗口大小、拥塞算法、ACK 延迟、消费延迟，以及丢包/ACK 丢包/重复/乱序/损坏五种故障率。它对每次运行只断言一条**必须永远成立**的不变量：
+
+1. 收到的文件与源文件逐字节相同；
+2. 两端都不抛出异常；
+3. 接收端在关闭后达到 `CLOSED`。
+
+```powershell
+$env:PYTHONPATH = "src"
+python scripts/fuzz_transfer.py --iterations 40 --seed 7
+```
+
+它的价值是真实的：第一次跑 40 次迭代就发现了 3 次失败，全部是「接收缓存刚好等于一个记录大小时传输卡到空闲超时」的死锁 —— 这是所有手写用例都没覆盖到的形状。修复后同一批种子全部通过。
+
+失败时的输出包含该次运行的完整配置（模式、payload、缓存、窗口、拥塞算法、两种延迟、五种故障率）和耗时，可以直接复制成新的回归用例。
 
 ## 3. 故障注入
 
@@ -146,23 +185,24 @@ Linux 虚拟机可以使用 `tc netem` 设置链路属性；如果实验环境�
 
 ### 4.1 仓库内已实现的场景
 
-`configs/matrix.json` 定义的场景与配置文件对应关系如下（每个场景默认重复 3 次）：
+`configs/matrix.json` 按「一次只变一个自变量」组织，每个场景重复 3 次：
 
-| 场景名 | 配置文件 | 模式 / 拥塞控制 | 文件大小 | 说明 |
-| --- | --- | --- | ---: | --- |
-| `T0-ideal` | `configs/no_loss.json` | SR / Reno | 256 KiB | 理想链路，测最高吞吐量 |
-| `T0-ideal-stop` | `configs/no_loss.json` | 停等 / none | 64 KiB | 停等基线 |
-| `T1-loss-1pct-gbn` | `configs/loss-1pct.json` | GBN / Reno | 256 KiB | 1% 丢包下 GBN 行为 |
-| `T1-loss-1pct-sr` | `configs/loss-1pct.json` | SR / Reno | 256 KiB | 1% 丢包下 SR 行为 |
-| `T2-loss-5pct-gbn` | `configs/loss-5pct.json` | GBN / Tahoe | 256 KiB | 5% 丢包下 GBN 与 Tahoe |
-| `T2-loss-5pct-sr` | `configs/loss-5pct.json` | SR / Reno | 256 KiB | 5% 丢包下 SR 与 Reno |
-| `T4-reorder-sr` | `configs/reorder-10pct.json` | SR / Reno | 256 KiB | 10% 乱序 + 1% 损坏 + 2% 重复 |
-| `T3-high-delay` | `configs/high-delay.json` | SR / Reno | 128 KiB | 单向 40 ms 固定时延 |
-| `T8-duplex` | `configs/loss-1pct.json` | SR / Reno | 128 KiB | 双向同时传输 |
-| `T9-delayed-ack-sr` | `configs/delayed-ack.json` | SR / Reno | 256 KiB | 与 `T1-loss-1pct-sr` 相同，只把 `ack_delay_ms` 设为 10，对照延迟 ACK |
-| `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB | 接收方每 100 ms 才消费一批数据，接收缓存 4 KiB |
+| 对比目的 | 场景名 | 配置文件 | ARQ / 拥塞控制 | 文件大小 |
+| --- | --- | --- | --- | ---: |
+| ARQ 基线（无丢包） | `T0-ideal-sr` / `T0-ideal-gbn` / `T0-ideal-stop` | `configs/no_loss.json` | SR·GBN·停等 / Reno·Reno·none | 256 KiB / 256 KiB / 64 KiB |
+| 轻度丢包下的 ARQ 差异 | `T1-arq-gbn` / `T1-arq-sr` | `configs/loss-1pct.json` | GBN / SR，均 Reno | 256 KiB |
+| 中度丢包下的 ARQ 差异 | `T2-arq-gbn` / `T2-arq-sr` | `configs/loss-5pct.json` | GBN / SR，均 Reno | 256 KiB |
+| 拥塞控制差异 | `T3-cc-tahoe` / `T3-cc-reno` | `configs/high-delay-loss.json` | 均 SR / Tahoe·Reno | 128 KiB |
+| 高时延（1% 丢包） | `T3-delay-1pct` | `configs/high-delay.json` | SR / Reno | 128 KiB |
+| 抖动 | `T3-jitter` | `configs/jitter.json` | SR / Reno | 128 KiB |
+| 乱序 | `T4-reorder` | `configs/reorder-10pct.json` | SR / Reno | 256 KiB |
+| 延迟 ACK | `T5-delayed-ack` | `configs/delayed-ack.json` | SR / Reno | 256 KiB |
+| 慢接收方 | `T7-slow-consumer` | `configs/slow-consumer.json` | SR / Reno | 64 KiB |
+| 双向同时传输 | `T8-duplex` | `configs/loss-1pct.json` | SR / Reno | 128 KiB |
 
-`T9-delayed-ack-sr` 与 `T1-loss-1pct-sr` 的一次本机回环对照（各 3 次，种子相同）：接收方独立 ACK 从 226 个降到 134–135 个（约 −41%，其中 91–92 个为合并或定时器到期发出），两组都是 2 次超时重传，goodput 均值都约 0.61 MB/s，没有可见差异。回环链路 RTT 很小，吞吐量主要受 200 ms 最小 RTO 的两次超时限制，因此该实验只说明 ACK 开销下降，不能据此声称延迟 ACK 提升吞吐量。
+`configs/corrupt-10pct.json` 覆盖 10% 报文损坏场景（CRC 必定失败），用于验证「坏包不交付、靠重传恢复」，是唯一会让握手也丢包的场景。
+
+**矩阵设计原则**：早期版本把 `T2-loss-5pct-gbn` 设成 GBN+Tahoe、`T2-loss-5pct-sr` 设成 SR+Reno，一次改了两个自变量，差异无法归因。现在 ARQ 对比固定拥塞算法为 Reno，拥塞控制对比固定 ARQ 为 SR。
 
 带宽与抖动（T5、T6）需要虚拟机或路由器侧的 `tc netem` 支持，仓库内的故障注入器不模拟带宽限制，报告中必须区分这两类实验来源。
 
@@ -212,6 +252,8 @@ rwnd_min,rwnd_max,cwnd_min,cwnd_max,rtt_avg_ms,rtt_min_ms,rtt_max_ms,
 rtt_samples,window_samples
 ```
 
+`goodput_bytes_per_s` 在没有有效测量时为 `null` 而不是 0：接收端未解码 `FILE_META` 前交付字节数为 0，而 Windows 的 `time.monotonic()` 分辨率约 15.6 ms，256 KiB 回环传输只占一个时钟刻度。把这两种情况都当成 0 或 16 ms 会把吞吐量算成 0 或几十 MB/s 的噪声。指标时间戳因此改用 `time.perf_counter()`（协议定时器仍用 `time.monotonic()`）。
+
 `scripts/run_scenario.py` 在此之上再记录 `run_id`、场景名、随机种子、输入/输出 SHA-256、A/B 两端返回码与 stderr，写入 `results/raw/<run_id>/summary.json`。`scripts/summarize_results.py` 把全部摘要归并成 31 列的 CSV，并用 `--aggregate`（默认 `results/tables/aggregate.csv`）按场景与角色输出三次重复的统计量：`runs`、`successes`、`goodput_mean/median/stdev`、`retransmissions_mean`、`timeouts_mean`、`rtt_avg_mean`、`cwnd_max_mean`、`rwnd_min_mean`、`wall_clock_mean`。只有一次运行时 `goodput_stdev` 留空——把单样本的标准差写成 0 会让人以为测量完全稳定。
 
 ### 5.4 窗口时间序列
@@ -228,19 +270,14 @@ elapsed_ms,cwnd_bytes,rwnd_bytes,flight_bytes
 
 `scripts/plot_windows.py --input results/raw --output results/figures` 把每份 CSV 渲染成一张独立 SVG（不依赖任何第三方绘图库），可直接嵌入报告 PDF。
 
-## 6. 对比实验
+加 `--compare` 会额外按场景叠加一张对比图；配合 `--compare-prefix 2` 可以把 `T3-cc-tahoe` 和 `T3-cc-reno` 合并成同一张 `cwnd` 曲线图，正是报告里 Tahoe/Reno 对比需要的形式。`--compare-key` 可切换为 `rwnd` 或 `flight`。
 
-report 至少包含下列图表或表格：
+## 6. 实验结果引用
 
-1. 停等、GBN、SR 在 T0、T1、T2 下的完成时间和有效吞吐量。
-2. GBN 与 SR 在相同丢包序列下的重传字节数。
-3. Tahoe 与 Reno 的 `cwnd`—时间曲线（T2 场景 `cwnd` 指标已有，曲线由 `scripts/plot_windows.py` 生成）。
-4. 不同 `window_packets` 对吞吐量和缓存占用的影响。
-5. 不同 `receive_buffer_bytes` 对 `rwnd` 和发送速率的影响（T7 慢消费者场景即为此设计）。
-6. 不同延迟下自适应 RTO 的变化（T3 高时延场景）。
-7. 双向同时发送时两个方向的 goodput 和重传率（T8 场景）。
-
-对比实验必须固定文件、Payload 大小、随机种子和网络条件，只改变待比较的协议参数。
+报告应从同一次矩阵运行的原始摘要生成，记录 Git 提交、配置和种子。
+对照实验固定 ARQ、文件大小和链路参数，只切换被比较的变量。
+比较 Tahoe 与 Reno 时，使用 `T3-cc-tahoe` 与 `T3-cc-reno`
+的三次重复，并同时核对完成率、重传次数和窗口曲线。
 
 ## 7. 验收门槛
 
@@ -275,6 +312,28 @@ report 至少包含下列图表或表格：
 5. 检查 `bytes_in_flight` 是否在累计 ACK 和 SACK 时只减少一次。
 6. 检查 RTO 是否使用单调时钟和 Karn 算法。
 7. 最后再检查拥塞控制，不要用调大 RTO 掩盖序号或 ACK 错误。
+
+## 7.5 提交打包
+
+`scripts/package_submission.py` 按课程要求生成「组号-组长姓名.zip」，内含：
+
+```text
+A/            运行点 A 的完整源码 + 运行说明.md + run.ps1 / run.sh
+B/            运行点 B 的完整源码 + 运行说明.md + run.ps1 / run.sh
+shared/       测试、文档、脚本
+report/       技术报告 PDF 与 PPT（若已生成）
+manifest.json 归档清单：组号、组长、文件列表、Python 版本、协议版本
+```
+
+```powershell
+$env:PYTHONPATH = "src"
+python scripts/package_submission.py --group 12 --leader 林洪宽 --check   # 只检查缺什么
+python scripts/package_submission.py --group 12 --leader 林洪宽           # 生成 submission/12-林洪宽.zip
+```
+
+两条命令都会列出仍缺失的材料（报告 PDF、PPT）。**缺材料时返回非零**，避免交出一个看似完整、实则缺少报告或 PPT 的压缩包。
+
+`run.ps1` / `run.sh` 只设置 `PYTHONPATH`、不预设任何业务参数——早期版本把 `--role` 写进包装脚本，导致文档里每条命令都变成重复参数错误。已实测：解压后只用 A、B 两个目录即可完成一次真实传输且哈希一致。
 
 ## 8. 实验结果保存
 

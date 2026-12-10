@@ -9,7 +9,7 @@ import unittest
 from rudp.config import Config, CongestionConfig, FaultInjectionConfig, TimerConfig, TransportConfig
 from rudp.connection import Connection, ConnectionState, HandshakeError
 from rudp.fault_injector import FaultInjector
-from rudp.constants import FLAG_ACK, FLAG_FIN, FLAG_PROBE, SEQUENCE_MODULUS
+from rudp.constants import FLAG_ACK, FLAG_FIN, FLAG_PROBE, SEQUENCE_MODULUS, RECV_BUFFER_SIZE
 from rudp.file_transfer import TransferSession, receive_file, send_file, transfer
 from rudp.options import NegotiatedOptions
 from rudp.packet import Packet, decode
@@ -150,12 +150,60 @@ class FlowControlIntegrationTests(unittest.TestCase):
 
             session._on_timers(time.monotonic())
 
-            datagram, _ = receiver_socket.recvfrom(2048)
+            datagram, _ = receiver_socket.recvfrom(RECV_BUFFER_SIZE)
             packet = decode(datagram)
             self.assertTrue(packet.flags & FLAG_PROBE)
             self.assertTrue(packet.flags & FLAG_ACK)
             self.assertEqual(packet.payload, b"")
             self.assertEqual(packet.ack_number, session.connection.receive_next)
+        finally:
+            sender_socket.close()
+            receiver_socket.close()
+
+    def test_zero_window_probe_keeps_running_after_the_window_empties(self) -> None:
+        """A closed window must keep probing even with nothing queued.
+
+        The window can close on an ACK that also acknowledges our last
+        in-flight segment: the sender then has no pending and no outstanding
+        data, yet the file is unfinished. If probing depended on queued data
+        it would stop here, and a lost window-update ACK would strand the
+        transfer until the idle timeout.
+        """
+
+        receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver_socket.bind(("127.0.0.1", 0))
+        sender_socket.bind(("127.0.0.1", 0))
+        receiver_socket.settimeout(1.0)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "source.bin"
+                source.write_bytes(b"x" * 4096)
+                sender = Connection(
+                    sender_socket,
+                    peer=receiver_socket.getsockname(),
+                    connection_id=78,
+                    send_next=10,
+                    receive_next=20,
+                )
+                session = TransferSession(
+                    sender, flow_config(capacity=4096, delay_ms=0), "sr", "none"
+                )
+                session.send_file(source)
+                session.peer_rwnd = 0
+                session.last_probe = 0.0
+
+                # No pending, no outstanding segment.
+                self.assertEqual(session.sender.pending, [])
+                self.assertEqual(session.sender.outstanding, {})
+                self.assertTrue(session._has_more_to_send())
+
+                session._on_timers(time.monotonic())
+
+                datagram, _ = receiver_socket.recvfrom(RECV_BUFFER_SIZE)
+                packet = decode(datagram)
+                self.assertTrue(packet.flags & FLAG_PROBE)
+                session.abort()
         finally:
             sender_socket.close()
             receiver_socket.close()
@@ -248,14 +296,14 @@ class ConnectionCloseTests(unittest.TestCase):
                 thread.join(timeout=1)
 
 
-    def test_simultaneous_close_terminates_on_both_sides(self) -> None:
-        """Both endpoints closing at once must still finish cleanly.
+    def test_simultaneous_close_is_acknowledged_not_retried(self) -> None:
+        """Both endpoints closing at once must complete without retry storms.
 
         Each side sends FIN and waits for an ACK of its own FIN. In a
-        simultaneous close the peer's FIN arrives instead, so neither side
-        sees the expected ACK and both fall back to exhausting their retries.
-        The important property is that this terminates in bounded time
-        rather than deadlocking, and that both sockets end up closed.
+        simultaneous close the peer's FIN arrives instead. ``close()`` must
+        acknowledge that FIN immediately (otherwise the peer keeps
+        retransmitting) and move through ``CLOSING`` to ``TIME-WAIT`` once its
+        own FIN is acknowledged, rather than exhausting its retries.
         """
 
         receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -291,7 +339,71 @@ class ConnectionCloseTests(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(sender.state, ConnectionState.CLOSED)
             self.assertEqual(receiver.state, ConnectionState.CLOSED)
-            self.assertLess(elapsed, 5.0)
+            # Exhausting three retries at 100 ms each takes at least 300 ms.
+            # A graceful exchange finishes in one round trip.
+            self.assertLess(elapsed, 0.3)
+        finally:
+            sender_socket.close()
+            receiver_socket.close()
+            if thread.is_alive():
+                receiver_socket.close()
+                thread.join(timeout=1)
+
+    def test_peer_fin_while_closing_is_reacknowledged(self) -> None:
+        """A peer that never hears our ACK must get a fresh one.
+
+        After the exchange the closer lingers for ``time_wait``; a
+        retransmitted FIN arriving during that window has to be answered, or
+        the peer exhausts its own retries.
+        """
+
+        receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        receiver_socket.bind(("127.0.0.1", 0))
+        sender_socket.bind(("127.0.0.1", 0))
+        receiver = Connection(receiver_socket)
+        sender = Connection(sender_socket)
+        options = sr_options(flow_config(4096, 0))
+        errors: list[BaseException] = []
+        acks: list[int] = []
+
+        def accept() -> None:
+            try:
+                receiver.accept(options=options, retries=60, timeout=0.08)
+                # Wait for the FIN, ACK it, then keep watching for repeats.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    try:
+                        packet = receiver._receive(time.monotonic() + 0.05)
+                    except (HandshakeError, TimeoutError):
+                        continue
+                    if packet.flags & FLAG_FIN:
+                        acks.append(packet.sequence_number)
+                        receiver._send(
+                            Packet(
+                                flags=FLAG_ACK,
+                                connection_id=receiver.connection_id,
+                                sequence_number=receiver.send_next,
+                                ack_number=(packet.sequence_number + 1) % SEQUENCE_MODULUS,
+                            )
+                        )
+                        break
+            except BaseException as error:  # noqa: BLE001
+                errors.append(error)
+
+        thread = threading.Thread(target=accept)
+        thread.start()
+        try:
+            sender.connect(
+                receiver_socket.getsockname(), options=options, retries=60, timeout=0.08
+            )
+            # A short TIME-WAIT keeps the test fast but still exercises the
+            # re-acknowledge branch.
+            sender.close(timeout=0.1, retries=3, time_wait=0.4)
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(acks), 1)
         finally:
             sender_socket.close()
             receiver_socket.close()

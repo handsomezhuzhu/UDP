@@ -21,26 +21,37 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import threading
 import time
 from typing import Iterator
 
 from .application.records import (
+    CONTROL_NAMES,
     ApplicationRecord,
+    ControlCommand,
     RECORD_HEADER_SIZE,
     RecordError,
     RecordKind,
     decode as decode_record,
     encode as encode_record,
+    make_file_end,
     make_file_meta,
-    parse_file_meta,
+    make_file_meta,
+    meta_blob,
+    parse_control,
+    parse_meta_blob,
+    split_meta,
 )
 from .arq.go_back_n import GoBackNReceiver, GoBackNSender
 from .arq.selective_repeat import SelectiveRepeatReceiver, SelectiveRepeatSender
-from .congestion_control import CongestionAlgorithm, CongestionController
+from .congestion_control import CongestionAlgorithm, CongestionController, CongestionState
 from .config import Config, with_ack_delay
 from .connection import Connection
-from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST
-from .metrics import TransferMetrics
+from .constants import FLAG_ACK, FLAG_DATA, FLAG_FIN, FLAG_PROBE, FLAG_RST, FLAG_SYN
+from .constants import RECV_BUFFER_SIZE
+from .flow_control import ReceiveWindow
+from .metrics import TransferMetrics, _now
+from .options import CC_ID_TO_NAME, CC_NAME_TO_ID
 from .packet import Packet, PacketError, decode
 from .rto import RttEstimator
 from .sequence import add, before
@@ -84,10 +95,19 @@ class FileAssembler:
         self.hasher.update(body)
         self.received_bytes += len(body)
 
-    def finish(self, announced_size: int, announced_digest: bytes) -> None:
+    def finish(
+        self, announced_size: int, announced_digest: bytes | None = None
+    ) -> None:
+        """Verify the transfer and publish the file.
+
+        ``announced_digest`` is only checked when the sender repeated it; the
+        authoritative comparison is between the digest carried by FILE_META
+        and the digest the receiver just computed over the bytes it wrote.
+        """
+
         if announced_size != self.total_size:
             raise TransferError("FILE_END size does not match FILE_META")
-        if announced_digest != self.expected_digest:
+        if announced_digest is not None and announced_digest != self.expected_digest:
             raise TransferError("FILE_END digest does not match FILE_META")
         if self.received_bytes != self.total_size:
             raise TransferError("received file is shorter than the declared size")
@@ -111,13 +131,18 @@ class FileAssembler:
 class OutboundStream:
     """Turn a file on disk into a stream of application records."""
 
-    def __init__(self, path: Path, chunk_size: int) -> None:
+    def __init__(self, path: Path, chunk_size: int, extended_records: bool = True) -> None:
         self.path = path
         self.total_size = path.stat().st_size
         self.digest = _sha256_file(path)
         self.transfer_id = secrets.randbits(32) or 1
+        if chunk_size < 1:
+            raise TransferError("max_payload leaves no room for file data")
+        metadata = make_file_meta(self.transfer_id, path.name, self.total_size, self.digest)
+        if not extended_records and len(metadata.body) > chunk_size:
+            raise TransferError("legacy peer does not support fragmented file metadata at this payload size")
         self._records = _record_stream(
-            path, self.transfer_id, self.total_size, self.digest, chunk_size
+            path, self.transfer_id, self.total_size, self.digest, chunk_size, extended_records
         )
         self.finished = False
 
@@ -125,10 +150,31 @@ class OutboundStream:
         if self.finished:
             return None
         try:
-            return next(self._records)
+            record = next(self._records)
         except StopIteration:
             self.finished = True
+            self.close()
             return None
+        if record[0] == RecordKind.FILE_END:
+            # A full queue may contain FILE_END without leaving space for
+            # another next_record() call to discover StopIteration.
+            self.finished = True
+            self.close()
+        return record
+
+    def close(self) -> None:
+        """Release the underlying file handle.
+
+        The generator keeps the file open between yields, so a failed or
+        abandoned transfer would hold the handle until garbage collection -
+        on Windows that is enough to make the file undeletable for the rest of
+        the process.
+        """
+
+        records = self._records
+        if records is not None:
+            records.close()
+            self._records = None
 
 
 class InboundStream:
@@ -140,6 +186,15 @@ class InboundStream:
         self.transfer_id: int | None = None
         self.expected_size: int | None = None
         self.done = False
+        # Set when the peer sends CANCEL; the session turns it into a
+        # TransferError so the caller sees a definite outcome instead of a
+        # silent truncation.
+        self.cancelled: str | None = None
+        self.last_control: str | None = None
+        self.paused = False
+        # Reassembly buffer for a metadata blob split into META_PART records.
+        self._meta_parts: dict[int, bytes] = {}
+        self._meta_total: int | None = None
 
     def feed(self, payload: bytes) -> None:
         if self.done:
@@ -150,17 +205,20 @@ class InboundStream:
         except RecordError as error:
             raise TransferError(f"malformed application record: {error}") from error
 
+        if record.kind is RecordKind.CONTROL:
+            self._handle_control(record)
+            return
+
         if self.assembler is None:
+            if record.kind is RecordKind.META_PART:
+                blob = self._accept_meta_part(record)
+                if blob is None:
+                    return
+                self._begin_transfer(record.transfer_id, blob)
+                return
             if record.kind is not RecordKind.FILE_META:
                 raise TransferError("first application record must be FILE_META")
-            name, digest = parse_file_meta(record)
-            if not name or Path(name).name != name or name in (".", ".."):
-                raise TransferError("unsafe file name in FILE_META")
-            self.transfer_id = record.transfer_id
-            self.expected_size = record.total_size
-            self.assembler = FileAssembler(
-                self.output, record.transfer_id, record.total_size, digest
-            )
+            self._begin_transfer(record.transfer_id, meta_blob(record))
             return
 
         if record.transfer_id != self.transfer_id:
@@ -168,15 +226,103 @@ class InboundStream:
         if record.kind is RecordKind.FILE_CHUNK:
             self.assembler.write_chunk(record.offset, record.body)
         elif record.kind is RecordKind.FILE_END:
-            self.assembler.finish(record.total_size, record.body)
+            # New senders leave the body empty: the digest is verified against
+            # what the receiver computed. A non-empty body is a legacy sender
+            # repeating the digest, which is checked for consistency.
+            self.assembler.finish(record.total_size, record.body or None)
             self.done = True
         elif record.kind is RecordKind.FILE_META:
             raise TransferError("duplicate FILE_META after file data")
-        # CONTROL and STATUS records are accepted and ignored by this version.
+        # STATUS records are accepted and ignored by this version.
+
+    def _accept_meta_part(self, record: ApplicationRecord) -> bytes | None:
+        """Collect one metadata fragment; return the blob once complete."""
+
+        if self.transfer_id is None:
+            self.transfer_id = record.transfer_id
+        elif record.transfer_id != self.transfer_id:
+            raise TransferError("received more than one transfer on one connection")
+        if self._meta_total is None:
+            self._meta_total = record.total_size
+        elif record.total_size != self._meta_total:
+            raise TransferError("metadata fragments disagree about their length")
+        if self._meta_total <= 0 or self._meta_total > 0xFFFF:
+            raise TransferError("implausible metadata length")
+        end = record.offset + len(record.body)
+        if end > self._meta_total:
+            raise TransferError("metadata fragment runs past the declared length")
+        self._meta_parts[record.offset] = record.body
+        if sum(len(part) for part in self._meta_parts.values()) < self._meta_total:
+            return None
+        blob = bytearray(self._meta_total)
+        covered = 0
+        for offset, part in sorted(self._meta_parts.items()):
+            if offset > covered:
+                raise TransferError("metadata fragments leave a gap")
+            blob[offset : offset + len(part)] = part
+            covered = max(covered, offset + len(part))
+        if covered != self._meta_total:
+            raise TransferError("metadata fragments do not cover the blob")
+        self._meta_parts.clear()
+        return bytes(blob)
+
+    def _begin_transfer(self, transfer_id: int, blob: bytes) -> None:
+        """Create the assembler once the whole metadata blob is available.
+
+        The file size lives inside the blob rather than in the record's
+        ``total_size`` field, so a fragmented FILE_META (where that field is
+        the blob length) and a single-record one are handled identically.
+        """
+
+        try:
+            name, digest, total_size = parse_meta_blob(blob)
+        except RecordError as error:
+            raise TransferError(f"invalid file metadata: {error}") from error
+        if total_size < 0:
+            raise TransferError("invalid declared file size")
+        if not name or Path(name).name != name or name in (".", ".."):
+            raise TransferError("unsafe file name in FILE_META")
+        self.transfer_id = transfer_id
+        self.expected_size = total_size
+        self.assembler = FileAssembler(self.output, transfer_id, total_size, digest)
+
+    @property
+    def started(self) -> bool:
+        """True once the metadata has been parsed and a transfer id exists."""
+
+        return self.transfer_id is not None
+
+    def _handle_control(self, record: ApplicationRecord) -> None:
+        try:
+            command = parse_control(record)
+        except RecordError as error:
+            raise TransferError(f"malformed control record: {error}") from error
+        # A CANCEL aimed at some other transfer must not abort this one: the
+        # check cannot wait until "assembler is not None" because CANCEL may
+        # legitimately arrive before FILE_META (the sender gave up that early).
+        if self.transfer_id is not None and record.transfer_id != self.transfer_id:
+            return
+        self.last_control = CONTROL_NAMES[command]
+        if command is ControlCommand.CANCEL:
+            self.cancelled = CONTROL_NAMES[command]
+            raise TransferError("peer cancelled the transfer")
+        if command is ControlCommand.PAUSE:
+            self.paused = True
+        elif command is ControlCommand.RESUME:
+            self.paused = False
 
     def abort(self) -> None:
         if self.assembler is not None and not self.assembler.finished:
             self.assembler.abort()
+
+    def __del__(self) -> None:
+        # A stream that is abandoned without abort() would leave its part file
+        # open (and on disk) until interpreter shutdown.
+        if not self.done:
+            try:
+                self.abort()
+            except Exception:  # noqa: BLE001 - nothing useful to do while dying
+                pass
 
 
 class TransferSession:
@@ -204,6 +350,10 @@ class TransferSession:
         self.config = config
         self.mode = mode
         self.cc_name = cc or config.congestion.algorithm
+        self.window_packets = config.transport.window_packets
+        if connection.options is not None:
+            self.window_packets = min(self.window_packets, connection.options.window_packets)
+            self.cc_name = CC_ID_TO_NAME[min(CC_NAME_TO_ID[self.cc_name], connection.options.cc_mode)]
         self.payload_limit = _max_payload(connection, config)
         self.chunk_size = self.payload_limit - RECORD_HEADER_SIZE
         self.sender = self._make_sender()
@@ -224,7 +374,12 @@ class TransferSession:
             min_rto=config.timer.min_rto_ms / 1000.0,
             max_rto=config.timer.max_rto_ms / 1000.0,
         )
-        self.capacity = config.transport.receive_buffer_bytes
+        # Single source of truth for receive-buffer occupancy: delivered
+        # but unconsumed records plus selectively-buffered out-of-order
+        # segments. TransferSession used to duplicate this arithmetic,
+        # which is how the two could disagree about the advertised window.
+        self.receive_window = ReceiveWindow(config.transport.receive_buffer_bytes)
+        self.capacity = self.receive_window.capacity_bytes
         self.peer_rwnd = (
             connection.options.receive_buffer_bytes
             if connection.options is not None
@@ -251,20 +406,40 @@ class TransferSession:
         self.last_progress = time.monotonic()
         self.last_probe = 0.0
         self.duplicate_acks = 0
-        self.last_ack_signature: tuple[int, int] | None = None
-        self.fast_retransmitted_for: tuple[int, int] | None = None
+        self.fast_retransmitted_for: int | None = None
+        self.recovery_end: int | None = None
         # A slow consumer is simulated by holding delivered records for a
         # while before handing them to the file assembler. The held bytes
         # count against the receive window, which is what makes the zero
         # window path and the window-update ACK observable in the lab.
         self.consumer_delay = consumer_delay_ms / 1000.0
-        # Simulated slow consumer: (delivered_at, size) of records the
-        # application has not "read" yet. The bytes count against rwnd until
-        # their consumer deadline; the session finishes only once it is empty.
         self.backlog: deque[tuple[float, int]] = deque()
-        self.backlog_bytes = 0
         self.last_advertised_window: int | None = None
-        self.window_update_threshold = max(1, 2 * self.payload_limit)
+        # Two MSS is the classic sizing rule, but it must stay reachable: a
+        # receive buffer smaller than two segments can never grow its window
+        # by that much, so the update would never fire and the sender would
+        # wait for the one-second probe - or, if the window also blocks the
+        # last record, deadlock until the idle timeout. Cap the threshold at
+        # half the buffer so any meaningful reopening is reported.
+        self.window_update_threshold = max(
+            1, min(2 * self.payload_limit, self.capacity // 2)
+        )
+        # Counts segments accepted while the advertised window was already
+        # zero. A conforming sender never does this; recording it turns a
+        # silent accounting drift into something the run summary can show.
+        self.window_violations = 0
+        # Public control requests may come from another thread. Keep one
+        # pending assertion and a monotonically increasing generation so a
+        # late PAUSE cannot undo a newer RESUME.
+        self._control_lock = threading.Lock()
+        self._inbound_transfer_id: int | None = None
+        self._control_generation = 0
+        self._peer_control_generation = 0
+        self._pending_control: ApplicationRecord | None = None
+        self._control_retry_at = 0.0
+        self._cancel_reason: str | None = None
+        self.peer_paused = False
+        self.last_peer_control: str | None = None
 
     # -- configuration ---------------------------------------------------
 
@@ -273,12 +448,12 @@ class TransferSession:
             return SelectiveRepeatSender(
                 self.connection.connection_id,
                 initial_sequence=self.connection.send_next,
-                window_packets=min(self.config.transport.window_packets, 32),
+                window_packets=min(self.window_packets, 32),
                 max_payload=self.payload_limit,
             )
         # Stop-and-wait is Go-Back-N with a window of one: the sender can only
         # have one DATA in flight and a timeout retransmits only that packet.
-        window = 1 if self.mode == "stop" else self.config.transport.window_packets
+        window = 1 if self.mode == "stop" else self.window_packets
         return GoBackNSender(
             self.connection.connection_id,
             initial_sequence=self.connection.send_next,
@@ -290,7 +465,7 @@ class TransferSession:
         if self.mode == "sr":
             return SelectiveRepeatReceiver(
                 initial_sequence=self.connection.receive_next,
-                window_packets=min(self.config.transport.window_packets, 32),
+                window_packets=min(self.window_packets, 32),
             )
         return GoBackNReceiver(initial_sequence=self.connection.receive_next)
 
@@ -301,7 +476,7 @@ class TransferSession:
             raise TransferError("outbound transfer is already configured")
         if not path.is_file():
             raise FileNotFoundError(path)
-        self.outbound = OutboundStream(path, self.chunk_size)
+        self.outbound = OutboundStream(path, self.chunk_size, self.connection.extended_records)
         if self.send_metrics is None:
             self.send_metrics = TransferMetrics(
                 role="?", mode=self.mode, cc=self.cc_name
@@ -309,8 +484,89 @@ class TransferSession:
         self.send_metrics.mode = self.mode
         self.send_metrics.cc = self.cc_name
         self.send_metrics.bytes_total = self.outbound.total_size
-        self.send_metrics.started_at = time.monotonic()
+        self.send_metrics.started_at = _now()
         return self.send_metrics
+
+    def request_pause(self) -> None:
+        """Ask the peer to pause its send direction."""
+        self._set_peer_command(ControlCommand.PAUSE)
+
+    def request_resume(self) -> None:
+        """Ask the peer to resume its send direction."""
+        self._set_peer_command(ControlCommand.RESUME)
+
+    def _set_peer_command(self, command: ControlCommand) -> None:
+        with self._control_lock:
+            if self._inbound_transfer_id is None:
+                raise TransferError("cannot control a transfer that has not started")
+            if not self.connection.extended_records:
+                raise TransferError("peer does not support confirmed pause and resume")
+            self._control_generation += 1
+            self._pending_control = ApplicationRecord(
+                RecordKind.CONTROL, self._inbound_transfer_id,
+                self._control_generation, 0, bytes([command]),
+            )
+            self._control_retry_at = 0.0
+
+    def _send_control_packet(self, flags: int, payload: bytes) -> None:
+        self.connection._send(
+            Packet(
+                flags=flags,
+                connection_id=self.connection.connection_id,
+                sequence_number=self.connection.send_next,
+                ack_number=self.connection.receive_next,
+                sack_bitmap=self._sack_bitmap(),
+                receive_window=self._advertised_window(),
+                payload=payload,
+            )
+        )
+
+    def _service_controls(self, now: float) -> None:
+        with self._control_lock:
+            cancel_reason = self._cancel_reason
+            control = self._pending_control
+            retry = control is not None and now >= self._control_retry_at
+            if retry:
+                self._control_retry_at = now + 0.2
+        if cancel_reason is not None:
+            error = TransferError(f"transfer cancelled: {cancel_reason}")
+            self.notify_peer(error)
+            raise error
+        if retry:
+            self._send_control_packet(FLAG_PROBE | FLAG_ACK, encode_record(control))
+
+    def _apply_advisory_control(self, packet: Packet) -> bool:
+        """Apply or confirm a current PAUSE/RESUME request."""
+        try:
+            record = decode_record(packet.payload)
+            command = parse_control(record)
+        except RecordError:
+            return False
+        if command not in (ControlCommand.PAUSE, ControlCommand.RESUME) or record.offset == 0:
+            return False
+        if packet.flags == FLAG_ACK:
+            with self._control_lock:
+                if record == self._pending_control:
+                    self._pending_control = None
+                    return True
+            return False
+        if self.outbound is None or record.transfer_id != self.outbound.transfer_id:
+            return False
+        changed = record.offset > self._peer_control_generation
+        if changed:
+            self._peer_control_generation = record.offset
+            self.peer_paused = command is ControlCommand.PAUSE
+            self.last_peer_control = CONTROL_NAMES[command]
+        # Repeat the confirmation if the first one was lost.
+        self._send_control_packet(FLAG_ACK, packet.payload)
+        return changed
+
+    def cancel(self, reason: str = "") -> None:
+        """Abort the transfer even if the peer has paused the data stream."""
+        if self.outbound is None:
+            raise TransferError("no outbound transfer to cancel")
+        with self._control_lock:
+            self._cancel_reason = reason or "cancelled by sender"
 
     def receive_file(self, output: Path) -> TransferMetrics:
         """Configure an incoming file transfer."""
@@ -325,7 +581,7 @@ class TransferSession:
         self.receive_metrics.mode = self.mode
         self.receive_metrics.cc = self.cc_name
         self.receive_metrics.ack_delay_ms = round(self.effective_ack_delay * 1000)
-        self.receive_metrics.started_at = time.monotonic()
+        self.receive_metrics.started_at = _now()
         return self.receive_metrics
 
     # -- public loop -----------------------------------------------------
@@ -337,6 +593,7 @@ class TransferSession:
         try:
             while True:
                 now = time.monotonic()
+                self._service_controls(now)
                 self._drain_backlog(now)
                 if self._flush_new_data(now):
                     # Our DATA carried ack_number, so any pending ACK rode on it.
@@ -344,11 +601,14 @@ class TransferSession:
                 elif self._ack_due(now):
                     self._send_pending_ack(now)
                 if self._finished():
+                    # The file transfer is complete. The grace period serves
+                    # retransmissions and is reported in the CLI wall time,
+                    # not in the transfer duration used to calculate goodput.
+                    self._finalize()
                     if self.inbound is not None and not self.peer_fin:
                         self._linger()
-                    self._finalize()
                     return
-                if self.peer_fin and not self._receive_done():
+                if self.peer_fin and self.inbound is not None and not self.inbound.done:
                     raise TransferError("peer closed before sending the whole file")
                 if timeout is not None and now - started > timeout:
                     raise TransferError("transfer timed out")
@@ -379,8 +639,19 @@ class TransferSession:
                         break
                     packet = self._receive(0.0)
                 self._on_timers(time.monotonic())
+        except BaseException:
+            # Clean up partial output here as well as in transfer(): a caller
+            # that drives the session directly would otherwise leave the part
+            # file open (and on disk) until the process exits.
+            self.abort()
+            raise
         finally:
             self._flush_held_datagram()
+            # Release the input file even on the success path: the generator
+            # holds it open between yields and would otherwise keep the source
+            # file locked until the session is collected.
+            if self.outbound is not None:
+                self.outbound.close()
             self.connection.sock.settimeout(None)
 
     def _flush_held_datagram(self) -> None:
@@ -394,6 +665,19 @@ class TransferSession:
         except OSError:
             pass
 
+    def _resend_final_ack(self) -> None:
+        """Re-acknowledge the peer's SYN so it can leave SYN-RECEIVED."""
+
+        self.connection._send(
+            Packet(
+                flags=FLAG_ACK,
+                connection_id=self.connection.connection_id,
+                sequence_number=self.connection.send_next,
+                ack_number=self.connection.receive_next,
+                receive_window=self._advertised_window(),
+            )
+        )
+
     # -- state queries ---------------------------------------------------
 
     def _linger(self) -> None:
@@ -406,7 +690,16 @@ class TransferSession:
         the peer's FIN arrives, so normal transfers only pay one round trip.
         """
 
-        deadline = time.monotonic() + max(0.0, self.config.timer.linger_ms / 1000.0)
+        linger = self.config.timer.linger_ms
+        if linger:
+            # The last DATA may already be using the maximum backed-off RTO.
+            linger = max(linger, self.config.timer.max_rto_ms + 50)
+        deadline = time.monotonic() + linger / 1000.0
+        # Flush an ACK that the delay policy was still holding. Without this
+        # the last DATA/FILE_END of a transfer would wait for a retransmission
+        # even though it had already been delivered and verified.
+        if self.ack_urgent or self.ack_deferred:
+            self._send_pending_ack(time.monotonic())
         while not self.peer_fin and time.monotonic() < deadline:
             packet = self._receive(0.05)
             if packet is None:
@@ -419,10 +712,15 @@ class TransferSession:
                 if packet.sequence_number == self.connection.receive_next:
                     self.connection.receive_next = add(self.connection.receive_next)
                 self.peer_fin = True
-                self._drain_backlog(time.monotonic(), force=True)
                 self._send_ack()
                 self._clear_ack_state()
             elif packet.flags & FLAG_DATA:
+                # Restart from the retransmission so a second lost final
+                # ACK can also be covered. FIN ends the grace period early.
+                if not before(packet.sequence_number, self.connection.receive_next):
+                    self.connection.pending_data = packet
+                    return
+                deadline = time.monotonic() + linger / 1000.0
                 self._send_ack()
                 self._clear_ack_state()
 
@@ -442,29 +740,33 @@ class TransferSession:
         return self._send_done() and self._receive_done()
 
     def _buffered_bytes(self) -> int:
-        buffered = self.backlog_bytes
-        if isinstance(self.receiver, SelectiveRepeatReceiver):
-            buffered += self.receiver.buffered_bytes
-        return buffered
+        return self.receive_window.buffered_bytes
 
     def _advertised_window(self) -> int:
-        return max(0, self.capacity - self._buffered_bytes())
+        return self.receive_window.advertised_window
 
-    def _drain_backlog(self, now: float, force: bool = False) -> None:
-        """Release backlog bytes once the simulated consumer "wakes up".
+    def _reserve_receive(self, byte_count: int) -> None:
+        """Account for accepted data and flag a sender that overshoots rwnd."""
 
-        ``force`` is used when the peer sent FIN: no more data can arrive, so
-        waiting for the simulated consumer delay would only risk a spurious
-        "peer closed before sending the whole file" error.
-        """
+        if not self.receive_window.reserve(byte_count):
+            self.window_violations += 1
+            self.receive_window.force_reserve(byte_count)
 
+    def _release_receive(self, byte_count: int) -> None:
+        self.receive_window.consume(byte_count)
+
+    def _sr_buffered_bytes(self) -> int:
+        if isinstance(self.receiver, SelectiveRepeatReceiver):
+            return self.receiver.buffered_bytes
+        return 0
+
+    def _drain_backlog(self, now: float) -> None:
+        """Release receive window space when the simulated consumer reads it."""
         if not self.backlog:
             return
-        while self.backlog and (
-            force or now - self.backlog[0][0] >= self.consumer_delay
-        ):
+        while self.backlog and now - self.backlog[0][0] >= self.consumer_delay:
             _, size = self.backlog.popleft()
-            self.backlog_bytes -= size
+            self._release_receive(size)
         self._maybe_send_window_update()
 
     def _maybe_send_window_update(self) -> None:
@@ -491,19 +793,21 @@ class TransferSession:
             or previous < self.payload_limit <= window
         ):
             self.ack_urgent = True
-        self.last_advertised_window = window
 
     def _next_wait(self, now: float) -> float:
         deadlines: list[float] = []
         deadline = self.sender.next_deadline(self.rtt.rto)
         if deadline is not None:
             deadlines.append(deadline)
-        if self._needs_probe():
+        if self._send_blocked_by_window() and self._has_more_to_send():
             deadlines.append(self.last_probe + 1.0)
         if self.backlog:
             deadlines.append(self.backlog[0][0] + self.consumer_delay)
         if self.ack_deadline is not None:
             deadlines.append(self.ack_deadline)
+        with self._control_lock:
+            if self._pending_control is not None:
+                deadlines.append(self._control_retry_at)
         wait = 0.2 if not deadlines else max(0.0, min(min(deadlines) - now, 0.5))
         injector = self.connection.fault_injector
         if injector is not None and getattr(injector, "has_held_datagram", False):
@@ -552,6 +856,7 @@ class TransferSession:
 
     def _transmit(self, packet: Packet) -> None:
         self.connection._send(packet)
+        self.last_advertised_window = packet.receive_window
         if self.send_metrics is not None:
             self.send_metrics.data_packets_sent += 1
             self.send_metrics.bytes_sent += len(packet.payload)
@@ -608,15 +913,52 @@ class TransferSession:
         self._send_ack()
         self._clear_ack_state()
 
+    def _send_blocked_by_window(self) -> bool:
+        """Return whether the peer window is what is holding the sender back.
+
+        ``peer_rwnd == 0`` is the textbook case, but a window that is merely
+        *smaller than the next queued record* blocks exactly the same way and
+        used to have no recovery path at all: the probe timer never armed, the
+        record could never be sent, and the transfer died on the idle timeout.
+        """
+
+        if self.peer_rwnd <= 0:
+            return True
+        if not self.sender.pending:
+            return False
+        return len(self.sender.pending[0]) > self.peer_rwnd
+
+    def _has_more_to_send(self) -> bool:
+        """Return whether the send direction still has work of any kind.
+
+        Used by the zero-window probe so it stays armed even when the window
+        closed after the last in-flight segment was acknowledged: in that
+        state ``pending`` and ``outstanding`` are both empty, but the file has
+        not finished, so the peer's window-update ACK is the only way forward
+        and a lost update has to be recovered by a probe.
+        """
+
+        if self.sender.pending or self.sender.outstanding:
+            return True
+        return self.outbound is not None and not self.outbound.finished
+
     def _flush_new_data(self, now: float) -> bool:
-        # Keep up to one window of payloads queued so a single loop
-        # iteration can fill the whole send window. Queueing only when
-        # ``pending`` was empty limited each iteration to one new DATA,
-        # which made the window ACK-clocked one packet at a time.
+        if self.peer_paused:
+            # The receiver asked us to stop. Retransmission timers keep
+            # running (see _on_timers), so unacknowledged data is still
+            # protected; only new records are held back.
+            self._record_metrics()
+            return False
+        window_bytes = (
+            self.peer_rwnd
+            if self.controller is None
+            else min(self.peer_rwnd, self.controller.cwnd)
+        )
+
         while (
-            len(self.sender.pending) < self.sender.window_packets
-            and self.outbound is not None
+            self.outbound is not None
             and not self.outbound.finished
+            and len(self.sender.pending) < self.sender.window_packets
         ):
             record = self.outbound.next_record()
             if record is None:
@@ -628,12 +970,6 @@ class TransferSession:
             return False
 
         self._record_metrics()
-        window_bytes = (
-            self.peer_rwnd
-            if self.controller is None
-            else min(self.peer_rwnd, self.controller.cwnd)
-        )
-        budget = max(0, window_bytes - self.sender.in_flight_bytes)
         packets = self.sender.poll_new_packets(
             now,
             ack_number=self.connection.receive_next,
@@ -641,7 +977,7 @@ class TransferSession:
             # The piggybacked ACK must carry the same SACK information as a
             # standalone ACK, because sending DATA clears the pending ACK.
             sack_bitmap=self._sack_bitmap(),
-            max_bytes=budget,
+            max_bytes=window_bytes,
         )
         for packet in packets:
             self._transmit(packet)
@@ -660,11 +996,19 @@ class TransferSession:
     # -- receiving -------------------------------------------------------
 
     def _receive(self, wait: float) -> Packet | None:
+        packet = self.connection.pending_data
+        if packet is not None:
+            self.connection.pending_data = None
+            return packet
         previous = self.connection.sock.gettimeout()
         self.connection.sock.settimeout(max(0.0, wait))
         try:
-            datagram, address = self.connection.sock.recvfrom(2048)
+            datagram, address = self.connection.sock.recvfrom(RECV_BUFFER_SIZE)
         except (socket.timeout, BlockingIOError):
+            return None
+        except ConnectionResetError:
+            # See Connection._receive: a transient ICMP unreachable must not
+            # end the transfer; the retransmission timer recovers the packet.
             return None
         finally:
             self.connection.sock.settimeout(previous)
@@ -687,31 +1031,69 @@ class TransferSession:
         if packet.flags & FLAG_RST:
             reason = packet.payload.decode("utf-8", errors="replace")
             raise TransferError(f"peer reset the connection: {reason}")
+        if packet.flags & FLAG_SYN and packet.flags & FLAG_ACK:
+            # The peer is still in SYN-RECEIVED because our final ACK was
+            # lost. It will keep retransmitting SYN-ACK and then give up
+            # while we are already sending data, so answer it again - the
+            # same duplicate-ACK rule TCP uses.
+            self._resend_final_ack()
+            return True
 
         progressed = False
-        if packet.flags & FLAG_PROBE:
+        if packet.payload and packet.flags in (FLAG_ACK, FLAG_PROBE | FLAG_ACK):
+            if self.connection.extended_records:
+                progressed = self._apply_advisory_control(packet)
+        elif packet.flags & FLAG_PROBE:
             self.ack_urgent = True
-            progressed = True
         if packet.flags & FLAG_ACK:
             progressed |= self._on_ack(packet, now)
         if packet.flags & FLAG_FIN:
             if packet.sequence_number == self.connection.receive_next:
                 self.connection.receive_next = add(self.connection.receive_next)
             self.peer_fin = True
-            self._drain_backlog(now, force=True)
             self.ack_urgent = True
             progressed = True
         if packet.flags & FLAG_DATA:
             if self.inbound is None:
-                raise TransferError("received file data but no output file is configured")
+                if not self._on_control_payload(packet.payload):
+                    # The first reverse DATA may itself carry the final ACK
+                    # for the current send direction.
+                    if self._send_done():
+                        self.connection.pending_data = packet
+                        return progressed
+                    raise TransferError("received file data but no output file is configured")
+                self.ack_urgent = True
+                return True
             progressed |= self._on_data(packet, now)
         return progressed
 
+    def _on_control_payload(self, payload: bytes) -> bool:
+        """Apply a CONTROL record that arrived on a send-only session."""
+
+        try:
+            record = decode_record(payload)
+        except RecordError:
+            return False
+        if record.kind is not RecordKind.CONTROL:
+            return False
+        try:
+            command = parse_control(record)
+        except RecordError as error:
+            raise TransferError(f"malformed control record: {error}") from error
+        if command is ControlCommand.CANCEL:
+            raise TransferError("peer cancelled the transfer")
+        self.peer_paused = command is ControlCommand.PAUSE
+        self.last_peer_control = CONTROL_NAMES[command]
+        return True
+
     def _on_ack(self, packet: Packet, now: float) -> bool:
+        window_opened = packet.receive_window > self.peer_rwnd
+        window_changed = packet.receive_window != self.peer_rwnd
         self.peer_rwnd = packet.receive_window
         if self.send_metrics is not None:
             self.send_metrics.ack_packets_received += 1
 
+        send_base_before = self.sender.send_base
         if self.mode == "sr":
             assert isinstance(self.sender, SelectiveRepeatSender)
             segments_before = dict(self.sender.outstanding)
@@ -735,30 +1117,49 @@ class TransferSession:
 
         acked_bytes = self.sender.last_acked_bytes
         self.connection.send_next = self.sender.send_next
-        if acked_bytes <= 0:
-            if packet.flags & FLAG_DATA:
-                # Every DATA in one of the peer's batches carries the same
-                # piggybacked (ack, sack). Like TCP (RFC 5681), only pure
-                # ACKs count as duplicates; otherwise a loss-free duplex
-                # transfer triggers spurious fast retransmits.
-                return False
-            signature = (packet.ack_number, packet.sack_bitmap)
-            if signature == self.last_ack_signature:
-                self.duplicate_acks += 1
-            else:
-                self.duplicate_acks = 1
-                self.last_ack_signature = signature
-            if self.duplicate_acks == 3 and self.fast_retransmitted_for != signature:
-                self.fast_retransmitted_for = signature
+
+        # Duplicate-ACK counting follows RFC 5681: an ACK that does not
+        # advance the cumulative ACK is a duplicate even when its SACK bitmap
+        # reports new out-of-order data. Treating SACK progress as "new data"
+        # reset the counter before it could reach three, so fast retransmit
+        # never fired in selective-repeat mode - which silently made Tahoe and
+        # Reno identical and left recovery entirely to timeouts.
+        #
+        # RFC 5681 also requires outstanding data: with an empty window every
+        # stale or duplicated ACK still carries ack_number == send_base, so
+        # counting those would trigger bogus retransmits of data that is
+        # already acknowledged.
+        advanced = self.sender.send_base != send_base_before
+        base_segment = self.sender.outstanding.get(send_base_before)
+        if (
+            packet.flags == FLAG_ACK
+            and not packet.payload
+            and not advanced
+            and base_segment is not None
+            and packet.ack_number == send_base_before
+            # A pure window update is flow control feedback. An SR ACK can
+            # still advertise a gap and a new window in the same datagram.
+            and (not window_changed or packet.sack_bitmap)
+        ):
+            self.duplicate_acks += 1
+            if (
+                self.duplicate_acks == 3
+                and self.fast_retransmitted_for != packet.ack_number
+                # Late duplicates from the original send cannot prove that
+                # the RTO retransmission of this same base was lost.
+                and base_segment.retransmission_count == 0
+            ):
+                self.fast_retransmitted_for = packet.ack_number
                 if self.controller is not None:
-                    self.controller.on_fast_retransmit()
+                    if self.controller.state is not CongestionState.FAST_RECOVERY:
+                        self.controller.on_fast_retransmit()
+                        if self.controller.state is CongestionState.FAST_RECOVERY:
+                            self.recovery_end = self.sender.send_next
                 fast_packets = self.sender.fast_retransmit(now)
                 for fast_packet in fast_packets:
                     self.connection._send(fast_packet)
                 if self.send_metrics is not None:
                     self.send_metrics.fast_retransmits += len(fast_packets)
-                return bool(fast_packets)
-            return False
 
         for segment in acknowledged_segments:
             if segment.retransmission_count == 0:
@@ -767,21 +1168,21 @@ class TransferSession:
                 if self.send_metrics is not None:
                     self.send_metrics.observe_rtt(sample)
         if self.controller is not None:
-            self.controller.on_new_ack(acked_bytes)
-        self.duplicate_acks = 0
-        self.last_ack_signature = None
-        self.fast_retransmitted_for = None
+            if self.recovery_end is None:
+                self.controller.on_new_ack(acked_bytes)
+            elif advanced and not before(self.sender.send_base, self.recovery_end):
+                self.controller.on_new_ack(max(acked_bytes, 1))
+                self.recovery_end = None
+        if advanced:
+            self.duplicate_acks = 0
+            self.fast_retransmitted_for = None
         self.connection.send_next = self.sender.send_next
-        return True
+        return bool(acknowledged_segments) or window_opened
 
     def _on_data(self, packet: Packet, now: float) -> bool:
         assert self.inbound is not None
         expected_before = self.connection.receive_next
-        sr_buffered_before = (
-            self.receiver.buffered_bytes
-            if isinstance(self.receiver, SelectiveRepeatReceiver)
-            else 0
-        )
+        buffered_before = self._sr_buffered_bytes()
         delivered: list[bytes] = []
         if self.mode == "sr":
             assert isinstance(self.receiver, SelectiveRepeatReceiver)
@@ -792,7 +1193,14 @@ class TransferSession:
             if payload is not None:
                 delivered = [payload]
         self.connection.receive_next = self.receiver.receive_next
-        self._schedule_data_ack(len(delivered), sr_buffered_before, now)
+
+        # Out-of-order data occupies receive buffer even though the application
+        # has not seen it yet, so it must shrink the advertised window too.
+        buffered_after = self._sr_buffered_bytes()
+        if buffered_after > buffered_before:
+            self._reserve_receive(buffered_after - buffered_before)
+        elif buffered_after < buffered_before:
+            self._release_receive(buffered_before - buffered_after)
 
         metrics = self.receive_metrics
         if metrics is not None:
@@ -808,17 +1216,16 @@ class TransferSession:
                 else:
                     metrics.out_of_order += 1
 
-        # Records reach the file assembler as soon as they are delivered in
-        # order, before any ACK can cover them: FILE_END is verified and the
-        # file committed first, so a failing commit (digest mismatch,
-        # os.replace error) can never look like a delivered file to the
-        # sender. The slow consumer is modelled only by the backlog, which
-        # keeps each record's bytes in rwnd until its own deadline.
-        received_at = time.monotonic()
         for payload in delivered:
-            self.inbound.feed(payload)
-            self.backlog.append((received_at, len(payload)))
-            self.backlog_bytes += len(payload)
+            if self._inbound_transfer_id is None:
+                with self._control_lock:
+                    self.inbound.feed(payload)
+                    self._inbound_transfer_id = self.inbound.transfer_id
+            else:
+                self.inbound.feed(payload)
+            self.backlog.append((now, len(payload)))
+            self._reserve_receive(len(payload))
+        self._schedule_data_ack(len(delivered), buffered_before, now)
         if metrics is not None:
             metrics.observe_rwnd(self._advertised_window())
         self._record_receive_window_sample()
@@ -842,7 +1249,7 @@ class TransferSession:
             else 0
         )
         in_order = advanced == 1 and sr_buffered_before == 0 and sr_buffered_after == 0
-        if self.effective_ack_delay <= 0 or not in_order:
+        if self.effective_ack_delay <= 0 or not in_order or self._advertised_window() == 0:
             self.ack_urgent = True
             return
         self.ack_deferred += 1
@@ -851,24 +1258,12 @@ class TransferSession:
 
     # -- timers ----------------------------------------------------------
 
-    def _needs_probe(self) -> bool:
-        """Whether the sender is blocked by the peer window and must probe.
-
-        Besides a zero window, a window too small for the next packet with
-        nothing in flight is also a dead end: no ACK is coming back, so if
-        the window update that reopens it is lost, only a probe recovers.
-        """
-
-        if self.peer_rwnd == 0:
-            return bool(self.sender.pending or self.sender.outstanding)
-        return bool(
-            self.sender.pending
-            and not self.sender.outstanding
-            and self.peer_rwnd < len(self.sender.pending[0])
-        )
-
     def _on_timers(self, now: float) -> None:
-        if self._needs_probe() and now - self.last_probe >= 1.0:
+        if (
+            self._send_blocked_by_window()
+            and self._has_more_to_send()
+            and now - self.last_probe >= 1.0
+        ):
             self.connection._send(
                 Packet(
                     flags=FLAG_PROBE | FLAG_ACK,
@@ -890,10 +1285,10 @@ class TransferSession:
             self.send_metrics.timeouts += 1
         if self.controller is not None:
             self.controller.on_timeout()
+            self.recovery_end = None
         self.rtt.backoff()
         for packet in expired:
             self.connection._send(packet)
-        self.last_progress = now
         if any(
             segment.retransmission_count > self.config.transport.max_retransmissions
             for segment in self.sender.outstanding.values()
@@ -908,12 +1303,45 @@ class TransferSession:
             self.send_metrics.bytes_delivered = self.outbound.total_size
             self.send_metrics.finish()
         if self.receive_metrics is not None and self.inbound is not None:
+            # A window violation is the receiver noticing that the sender sent
+            # past the advertised window, so it belongs to the receive side.
+            self.receive_metrics.window_violations = self.window_violations
             self.receive_metrics.bytes_delivered = self.inbound.expected_size or 0
             self.receive_metrics.finish()
 
     def abort(self) -> None:
+        if self.outbound is not None:
+            self.outbound.close()
         if self.inbound is not None:
             self.inbound.abort()
+
+    def notify_peer(self, error: BaseException) -> None:
+        """Tell the peer the transfer failed, so it stops waiting.
+
+        The RST is the only signal the peer gets, and it travels over the same
+        lossy path as everything else: a single transmission can be dropped,
+        after which the peer waits out its entire idle timeout (30 s by
+        default) before reporting a network fault for what was a local
+        decision. Sending it three times costs three datagrams and makes a
+        total loss unlikely; a duplicate RST is harmless because the handler
+        only raises.
+        """
+
+        if self.connection.peer is None:
+            return
+        reason = f"{type(error).__name__}: {error}".encode("utf-8")[:200]
+        packet = Packet(
+            flags=FLAG_RST,
+            connection_id=self.connection.connection_id,
+            sequence_number=self.connection.send_next,
+            ack_number=self.connection.receive_next,
+            payload=reason,
+        )
+        for _ in range(3):
+            try:
+                self.connection._send(packet)
+            except OSError:
+                return
 
 
 def _resolve_output_path(output: Path) -> Path:
@@ -936,8 +1364,13 @@ def _record_stream(
     total_size: int,
     digest: bytes,
     chunk_size: int,
+    extended_records: bool = True,
 ) -> Iterator[bytes]:
-    yield encode_record(make_file_meta(transfer_id, path.name, total_size, digest))
+    if extended_records:
+        for record in split_meta(transfer_id, path.name, total_size, digest, chunk_size):
+            yield encode_record(record)
+    else:
+        yield encode_record(make_file_meta(transfer_id, path.name, total_size, digest))
     with path.open("rb") as stream:
         offset = 0
         while True:
@@ -954,15 +1387,7 @@ def _record_stream(
                 )
             )
             offset += len(body)
-    yield encode_record(
-        ApplicationRecord(
-            RecordKind.FILE_END,
-            transfer_id,
-            total_size,
-            total_size,
-            digest,
-        )
-    )
+    yield encode_record(make_file_end(transfer_id, total_size, b"" if extended_records else digest))
 
 
 def _max_payload(connection: Connection, config: Config) -> int:
@@ -1005,16 +1430,21 @@ def transfer(
         consumer_delay_ms=consumer_delay_ms,
         ack_delay_ms=ack_delay_ms,
     )
-    if send_path is not None:
-        session.send_file(send_path)
-    if receive_path is not None:
-        session.receive_file(receive_path)
     if send_path is None and receive_path is None:
         raise TransferError("transfer needs a send path, a receive path, or both")
     try:
+        if send_path is not None:
+            session.send_file(send_path)
+        if receive_path is not None:
+            session.receive_file(receive_path)
         session.run(timeout=timeout)
-    except Exception:
+    except Exception as error:
         session.abort()
+        # Tell the peer why the transfer stopped. Without this the other end
+        # keeps waiting for data that will never arrive and only fails after
+        # its idle timeout, which looks like a network fault rather than a
+        # local configuration error (e.g. a payload too small for FILE_META).
+        session.notify_peer(error)
         raise
     return session.send_metrics, session.receive_metrics
 

@@ -27,6 +27,17 @@ from rudp.options import (
 )
 
 
+def _version() -> str:
+    """Return the protocol version, or a placeholder if it cannot be read."""
+
+    try:
+        import rudp
+
+        return str(rudp.__version__)
+    except Exception:  # noqa: BLE001 - --version must never fail
+        return "unknown"
+
+
 def parse_address(value: str) -> tuple[str, int]:
     host, separator, port = value.rpartition(":")
     if not separator or not host:
@@ -95,6 +106,16 @@ def main(argv: list[str] | None = None) -> int:
         help="per-FIN timeout in seconds (default: 0.2)",
     )
     parser.add_argument(
+        "--time-wait",
+        type=float,
+        default=None,
+        help=(
+            "keep the socket open this many seconds after the FIN exchange "
+            "so a retransmitted FIN is still acknowledged "
+            "(default: timer.time_wait_ms from the config)"
+        ),
+    )
+    parser.add_argument(
         "--read-delay-ms",
         type=int,
         default=None,
@@ -113,6 +134,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"rudp {_version()}",
+        help="show the protocol implementation version and exit",
+    )
     args = parser.parse_args(argv)
 
     if args.role == "A" and args.peer is None:
@@ -127,17 +154,28 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--output must be a file path, not a directory")
     if args.read_delay_ms is not None and not 0 <= args.read_delay_ms <= 60000:
         parser.error("--read-delay-ms must be between 0 and 60000")
+    if args.time_wait is not None and not 0 <= args.time_wait <= 60:
+        parser.error("--time-wait must be between 0 and 60 seconds")
 
     try:
         config = load(args.config)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         parser.error(f"could not load config: {error}")
+    if args.time_wait is None:
+        args.time_wait = config.timer.time_wait_ms / 1000.0
     try:
         config = with_ack_delay(config, args.ack_delay_ms)
     except ValueError as error:
         parser.error(f"invalid --ack-delay-ms: {error}")
     cc = args.cc or config.congestion.algorithm
     options = _options(config, args.mode, cc)
+    # The handshake previously used the hard-coded 5 x 0.2 s default, which
+    # is only one second of tolerance: with 10% packet corruption the SYN or
+    # SYN-ACK was lost often enough that a perfectly healthy pair never met.
+    # Derive the budget from the configured retransmission limit and initial
+    # RTO so the handshake is as resilient as the data phase.
+    handshake_retries = max(5, config.transport.max_retransmissions)
+    handshake_timeout = max(0.2, config.timer.initial_rto_ms / 1000.0)
     summaries: list[dict] = []
     started_at = time.monotonic()
 
@@ -149,9 +187,18 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.role == "A":
                 assert args.peer is not None
-                connection.connect(args.peer, options=options)
+                connection.connect(
+                    args.peer,
+                    options=options,
+                    retries=handshake_retries,
+                    timeout=handshake_timeout,
+                )
             else:
-                connection.accept(options=options)
+                connection.accept(
+                    options=options,
+                    retries=handshake_retries,
+                    timeout=handshake_timeout,
+                )
 
             # A single transfer session handles both directions at once, so
             # passing --input and --output on both sides performs a
@@ -189,7 +236,11 @@ def main(argv: list[str] | None = None) -> int:
                         metrics.write_trace(trace)
         finally:
             try:
-                connection.close(timeout=args.close_timeout, retries=3)
+                connection.close(
+                    timeout=args.close_timeout,
+                    retries=3,
+                    time_wait=args.time_wait,
+                )
             except OSError:
                 sock.close()
 
